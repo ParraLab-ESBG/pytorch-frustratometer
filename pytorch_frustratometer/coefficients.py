@@ -80,7 +80,7 @@ class Coefficients:
     ])
 
     # Distance / graph
-    min_seq_distance: int = 3
+    min_seq_distance: int = 2
 
     # Electrostatics
     electrostatic_epsilon: float = 80.0           # Dielectric constant
@@ -102,10 +102,12 @@ class Coefficients:
     # x-coordinate bug in PDBToCoordinates.py); False = CA (original behaviour, matches AWSEM.py)
     gly_hbeta: bool = False
 
-    # GLY pair-mode decoy correction: when True, decoy pair distances are corrected for
-    # GLY↔non-GLY swaps (native-GLY decoys use vCB; native-non-GLY GLY decoys use CA).
-    # Default False = original behaviour (all decoys evaluated at native CA/CB distance).
-    gly_pair_correction: bool = False
+    # GLY pair-mode decoy/mutant correction: pair distances are corrected for GLY↔non-GLY
+    # swaps (native-GLY → non-GLY uses vCB; native-non-GLY → GLY uses CA), because GLY has
+    # no CB and AWSEM falls back to CA as its interaction centre. Affects the mutational
+    # decoy path and the configurational DMFS scan. Set False only to reproduce the
+    # uncorrected behaviour, which evaluates every swap at the native CA/CB distance.
+    gly_pair_correction: bool = True
 
     # Feature-calculator aliases (used by _density_edge_features)
     density_threshold: float = 2.6  # same as threshold

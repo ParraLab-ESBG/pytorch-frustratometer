@@ -91,7 +91,7 @@ def read_ref(ref_path):
 # Test 1: densities are actually different at GLY positions
 # ---------------------------------------------------------------------------
 
-def test_densities(model, batch):
+def check_densities(model, batch):
     print("\n=== Test 1: GLY alternative densities ===")
 
     rho_native = batch["residue_density"][0]  # [L]
@@ -148,7 +148,7 @@ def test_densities(model, batch):
 # Test 2: energies change after GLY correction
 # ---------------------------------------------------------------------------
 
-def test_energy_change(model, batch, rho_vcb, rho_ca):
+def check_energy_change(model, batch, rho_vcb, rho_ca):
     """
     Show FI at GLY positions with and without the GLY correction.
 
@@ -198,7 +198,7 @@ def test_energy_change(model, batch, rho_vcb, rho_ca):
 # Test 3: compare to FrustratometeR reference
 # ---------------------------------------------------------------------------
 
-def test_vs_reference(model, batch, ref_path, mode):
+def check_vs_reference(model, batch, ref_path, mode):
     """
     Compare our FrstIndex against a FrustratometeR reference file.
 
@@ -308,7 +308,7 @@ def test_vs_reference(model, batch, ref_path, mode):
 # Test 5: energy breakdown diagnostic — pinpoint the discrepancy
 # ---------------------------------------------------------------------------
 
-def test_energy_breakdown(model, batch, pos_1indexed, ref_fi_by_mut=None, ref_fi_by_mut2=None):
+def check_energy_breakdown(model, batch, pos_1indexed, ref_fi_by_mut=None, ref_fi_by_mut2=None):
     """
     For a specific residue position (1-indexed), print the per-AA energy
     breakdown (burial, water, elec, total) and computed FI.
@@ -1014,7 +1014,7 @@ def run_mutations_exact_gly(model, batch):
     return pd.DataFrame(rows)
 
 
-def test_gly_components(model, batch, res_1indexed_list, ref_df=None):
+def check_gly_components(model, batch, res_1indexed_list, ref_df=None):
     """
     For each GLY position in res_1indexed_list, print a per-AA breakdown
     showing burial / water / elec contributions from both _compute_gly_native_fi
@@ -1167,7 +1167,7 @@ def test_gly_components(model, batch, res_1indexed_list, ref_df=None):
                       f"{e_vcb:>9.3f}  {E_mutant_list[d]:>10.4f}  {fi_nat:>9.3f}  {fi_mut:>9.3f}{ref_str}")
 
 
-def test_mutate_res(our_df_or_path, mut_ref_dir):
+def check_mutate_res(our_df_or_path, mut_ref_dir):
     """
     Compare our singleresidue_mutations output against FrustratometeR's
     MutationsData reference.
@@ -1300,7 +1300,7 @@ def test_mutate_res(our_df_or_path, mut_ref_dir):
 # Test 6: X→G (non-GLY → GLY decoy) errors by position
 # ---------------------------------------------------------------------------
 
-def test_gly_decoy_by_position(our_df, ref_df, batch, model=None, top_n=20):
+def check_gly_decoy_by_position(our_df, ref_df, batch, model=None, top_n=20):
     """
     For X→G mutations (non-GLY native → GLY decoy), print per-position errors
     sorted by magnitude.
@@ -1403,7 +1403,7 @@ def test_gly_decoy_by_position(our_df, ref_df, batch, model=None, top_n=20):
 # Per-position bias diagnostic for G→X mutations
 # ---------------------------------------------------------------------------
 
-def test_gly_position_bias(our_df, ref_df, batch, model=None):
+def check_gly_position_bias(our_df, ref_df, batch, model=None):
     """
     Per-GLY-position signed-error diagnostic for G→X mutations.
 
@@ -1528,7 +1528,7 @@ def test_gly_position_bias(our_df, ref_df, batch, model=None):
 # Density diagnostic at specific residue positions
 # ---------------------------------------------------------------------------
 
-def test_density_at_positions(model, batch, res_1indexed_list):
+def check_density_at_positions(model, batch, res_1indexed_list):
     """
     Print rho_nat and rho_vcb at a list of 1-indexed residue positions.
 
@@ -1658,7 +1658,7 @@ def main():
             sys.exit("--mut-ref is required when --mutations is given")
         if not os.path.exists(args.mut_ref):
             sys.exit(f"MutationsData reference not found: {args.mut_ref}")
-        test_mutate_res(args.mutations, args.mut_ref)
+        check_mutate_res(args.mutations, args.mut_ref)
         print("\nDone.")
         return
 
@@ -1688,14 +1688,14 @@ def main():
     batch = {k: v.to(args.device) if isinstance(v, torch.Tensor) else v
              for k, v in batch.items()}
 
-    rho_vcb, rho_ca = test_densities(model, batch)
-    test_energy_change(model, batch, rho_vcb, rho_ca)
+    rho_vcb, rho_ca = check_densities(model, batch)
+    check_energy_change(model, batch, rho_vcb, rho_ca)
 
     if args.ref:
         if not os.path.isfile(args.ref):
             print(f"\nReference file not found: {args.ref}")
         else:
-            test_vs_reference(model, batch, args.ref, args.mode)
+            check_vs_reference(model, batch, args.ref, args.mode)
 
     # Pre-load reference DataFrames for any diagnostic that needs them
     from pytorch_frustratometer.data.io import read_mutations_data
@@ -1725,7 +1725,7 @@ def main():
                 pos_rows2 = ref_df2_cached[ref_df2_cached["Res"] == pos]
                 if len(pos_rows2) > 0:
                     ref_fi_by_mut2 = dict(zip(pos_rows2["AA"], pos_rows2["FrstIndex"].astype(float)))
-            test_energy_breakdown(model, batch, pos,
+            check_energy_breakdown(model, batch, pos,
                                   ref_fi_by_mut=ref_fi_by_mut,
                                   ref_fi_by_mut2=ref_fi_by_mut2)
 
@@ -1738,16 +1738,16 @@ def main():
             if args.mutations:
                 # User provided a pre-computed file — use that instead of re-running
                 print("\nRunning Test 4 from pre-computed mutations file …")
-                worst_positions = test_mutate_res(args.mutations, args.mut_ref)
+                worst_positions = check_mutate_res(args.mutations, args.mut_ref)
             else:
                 print("\nRunning mutation scanning from PDB …")
                 our_df_cached = run_mutations_from_pdb(model, batch)
                 print(f"  Generated {len(our_df_cached):,} mutation rows in memory.")
-                worst_positions = test_mutate_res(our_df_cached, args.mut_ref)
+                worst_positions = check_mutate_res(our_df_cached, args.mut_ref)
 
             # Density diagnostic: print rho_nat / rho_vcb at worst GLY positions
             if worst_positions and args.pdb:
-                test_density_at_positions(model, batch, worst_positions)
+                check_density_at_positions(model, batch, worst_positions)
 
     # Test 6: X→G decoy errors by position
     if args.diagnose_gly_decoy is not None:
@@ -1762,7 +1762,7 @@ def main():
         else:
             df_for_decoy = (our_df_cached if isinstance(our_df_cached, pd.DataFrame)
                             else pd.read_csv(our_df_cached, sep=r"\s+", comment="#"))
-            test_gly_decoy_by_position(df_for_decoy, ref_df_cached, batch,
+            check_gly_decoy_by_position(df_for_decoy, ref_df_cached, batch,
                                        model=model, top_n=top_n)
 
     # Test: per-position bias for G→X (column-level error investigation)
@@ -1774,7 +1774,7 @@ def main():
         else:
             df_for_bias = (our_df_cached if isinstance(our_df_cached, pd.DataFrame)
                            else pd.read_csv(our_df_cached, sep=r"\s+", comment="#"))
-            test_gly_position_bias(df_for_bias, ref_df_cached, batch, model=model)
+            check_gly_position_bias(df_for_bias, ref_df_cached, batch, model=model)
 
     # Test 4 (second reference): compare same mutations against --mut-ref2
     if args.mut_ref2:
@@ -1790,7 +1790,7 @@ def main():
                     our_df_cached = run_mutations_from_pdb(model, batch)
                     print(f"  Generated {len(our_df_cached):,} mutation rows in memory.")
             print(f"\n--- Comparison against second reference: {args.mut_ref2} ---")
-            test_mutate_res(our_df_cached, args.mut_ref2)
+            check_mutate_res(our_df_cached, args.mut_ref2)
 
     # Test 4c: exact X→G FI via per-mutant mini-batch
     if args.exact_gly:
@@ -1800,7 +1800,7 @@ def main():
             print("\n=== Test 4c: exact X→G FI (per-mutant mini-batch) ===")
             exact_df = run_mutations_exact_gly(model, batch)
             print(f"  Generated {len(exact_df):,} mutation rows.")
-            test_mutate_res(exact_df, args.mut_ref)
+            check_mutate_res(exact_df, args.mut_ref)
 
     # Test 4b: per-mutant AWSEM energies via _compute_gly_mutant_fi
     if args.mutant_fi:
@@ -1810,7 +1810,7 @@ def main():
             print("\n=== Test 4b: _compute_gly_mutant_fi (absolute AWSEM at vCB) ===")
             mutfi_df = run_mutations_mutant_fi(model, batch)
             print(f"  Generated {len(mutfi_df):,} mutation rows.")
-            test_mutate_res(mutfi_df, args.mut_ref)
+            check_mutate_res(mutfi_df, args.mut_ref)
 
     # Component breakdown diagnostic at specified GLY positions
     if args.components_pos is not None:
@@ -1822,10 +1822,143 @@ def main():
                 ref_df_comp = read_mutations_data(args.mut_ref)
             except Exception as e:
                 print(f"  (could not load mut-ref for component breakdown: {e})")
-        test_gly_components(model, batch, args.components_pos, ref_df=ref_df_comp)
+        check_gly_components(model, batch, args.components_pos, ref_df=ref_df_comp)
 
     print("\nDone.")
 
 
 if __name__ == "__main__":
     main()
+
+
+# ---------------------------------------------------------------------------
+# pytest suite
+#
+# Everything above is the diagnostic CLI (run it directly; see the module
+# docstring). The check_* routines there need a FrustratometeR reference tree
+# and interactive arguments, so they cannot run unattended. What follows are
+# real pytest tests for the parts that can be asserted from a bundled PDB.
+# ---------------------------------------------------------------------------
+
+import pytest
+from pathlib import Path
+
+_TEST_PDB = Path(__file__).parent / "data" / "1r69.pdb"
+GLY_IDX = 5
+
+
+def _batch_with_densities(m):
+    """Build a batch and populate residue densities for model *m*.
+
+    load_batch() above calls model.compute_densities(), which only exists on
+    FrustratometerBase; Frustratometer() returns a Frustratometer3 without it.
+    Call the density helper directly so this does not depend on that.
+    """
+    from pytorch_frustratometer.base import _compute_residue_densities
+    b = load_batch(str(_TEST_PDB))
+    if "residue_density" not in b:
+        b["residue_density"], b["burial_density"], _ = _compute_residue_densities(
+            b["atom_positions"], b["aa_type"], b["seq_mask"], b["hetatm"],
+            b["residue_index"], b["distance"], m.coefficients,
+            chain_index=b.get("chain_index"), edge_index=b.get("edge_index"),
+            dtype=m.dtype,
+        )
+    return b
+
+
+@pytest.fixture(scope="module")
+def model():
+    m = get_model("singleresidue")
+    m.eval()
+    return m
+
+
+@pytest.fixture(scope="module")
+def batch(model):
+    return _batch_with_densities(model)
+
+
+@pytest.fixture(scope="module")
+def gly_mask(batch):
+    mask = (batch["aa_type"][0] == GLY_IDX)
+    if not bool(mask.any()):
+        pytest.skip(f"{_TEST_PDB.name} has no glycine")
+    return mask
+
+
+def test_pdb_has_glycine(gly_mask):
+    """The fixture PDB must contain GLY or the rest of the suite is vacuous."""
+    assert int(gly_mask.sum()) > 0
+
+
+def test_gly_pair_correction_on_by_default():
+    """GLY CB/CA handling is a correctness fix, so it must not be opt-in."""
+    from pytorch_frustratometer.coefficients import Coefficients
+    assert Coefficients().gly_pair_correction is True
+
+
+def test_ideal_vcb_differs_from_ca_at_gly(batch, gly_mask):
+    """A virtual CB must actually be placed away from CA, else the
+    native-GLY -> non-GLY correction is a no-op."""
+    from pytorch_frustratometer.structure.geometry import compute_ideal_vcb
+    vcb = compute_ideal_vcb(batch)[0]
+    ca = batch["atom_positions"][0][:, 1]
+    d = (vcb[gly_mask] - ca[gly_mask]).norm(dim=-1)
+    # CHARMM36 ideal CA-CB bond length is 1.522 A
+    assert float(d.min()) > 1.0, "vCB collapsed onto CA at a GLY position"
+    assert float(d.max()) < 2.0, f"vCB implausibly far from CA: {float(d.max()):.2f} A"
+
+
+def test_configurational_dmfs_gly_correction_is_selective(batch):
+    """compute_configurational_dmfs must move GLY-involving combinations only.
+
+    The mutant interaction centre depends on the mutant identity, so GLY
+    substitutions switch CB -> CA. Everything else must stay bit-exact, which is
+    what makes the correction safe to enable by default.
+    """
+    import torch
+    from pytorch_frustratometer.coefficients import Coefficients
+
+    def run(gly_on):
+        # Frustratometer3 is a Lightning wrapper; the AWSEM model carrying the
+        # mixin methods (and the coefficients the energy path reads) is .awsem
+        m = get_model("configurational")
+        m.eval()
+        awsem = m.awsem
+        object.__setattr__(awsem.coefficients, "gly_pair_correction", gly_on)
+        b = _batch_with_densities(awsem)
+        with torch.no_grad():
+            stats = torch.zeros(b["aa_type"].shape[0], 2, dtype=awsem.dtype)
+            return awsem.compute_configurational_dmfs(b, stats)["all_energies"]
+
+    off, on = run(False), run(True)
+    assert off.shape == on.shape
+
+    # Which combinations may legitimately move? The interaction centre changes
+    # when the MUTANT is GLY (CB -> CA) and also when the NATIVE is GLY and the
+    # mutant is not (CA -> ideal vCB). The second case touches every combination
+    # on an edge that has a native glycine at either end, so selectivity has to
+    # be judged per edge, not per amino-acid pair alone.
+    m = get_model("configurational")
+    b = _batch_with_densities(m.awsem)
+    ei = b["edge_index"][0]
+    aa = b["aa_type"][0]
+    native_gly_edge = (aa[ei[0].clamp(min=0)] == GLY_IDX) | (aa[ei[1].clamp(min=0)] == GLY_IDX)
+
+    aa1 = torch.arange(400) // 20
+    aa2 = torch.arange(400) % 20
+    mutant_gly = (aa1 == GLY_IDX) | (aa2 == GLY_IDX)
+
+    diff = (off - on).abs()[0]                       # [E, 400]
+    frozen = diff[~native_gly_edge][:, ~mutant_gly]  # no GLY native, no GLY mutant
+    moved_mut = diff[:, mutant_gly]                  # GLY mutant anywhere
+
+    assert float(frozen.max()) == 0.0, (
+        "combinations with no glycine at either end, native or mutant, must be "
+        f"bit-exact; max |dE| = {float(frozen.max()):.3e}")
+    assert float(moved_mut.max()) > 0.0, \
+        "GLY mutants unchanged; the correction did nothing"
+    if bool(native_gly_edge.any()):
+        moved_nat = diff[native_gly_edge][:, ~mutant_gly]
+        assert float(moved_nat.max()) > 0.0, \
+            "native-GLY edges unchanged; the CA -> vCB half of the fix did nothing"

@@ -5,7 +5,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
-## [Unreleased]
+## [0.2.0]
+
+### Fixed
+
+- Configurational contact DMFS now uses the structure-wide decoy distribution and the correct contact distances for substitutions to or from glycine.
+- In single-residue DMFS, the wild-type entry at each position (including G→G) now reports the native single-residue frustration index in text and shard outputs.
+
+### Added
+
+- Frustration analysis for XTC and DCD trajectories, including multiple trajectories with one topology, and dynamic cluster plots with signed residue correlations.
+- Experimental FrustraEvo analysis of frustration conservation across aligned protein families.
+
+### Changed
+
+- The default minimum sequence separation for same-chain contacts is now 2 (previously 3).
+- AWSEM mutational and sampled configurational contact calculations now enable `gly_pair_correction` by default. This affects the decoy reference used even for runs without DMFS. The single-residue DMFS identity fix is independent of this setting.
+- Removed the legacy `pt.zst` shard output format.
+
+## [0.1.0] - 2026-11-09
+
+The initial PyPI release was published from the lab repository's `v0.0.1` tag.
 
 ### Added
 - Full PyTorch implementation of single-residue, mutational, and configurational frustration modes

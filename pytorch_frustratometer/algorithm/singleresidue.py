@@ -91,8 +91,8 @@ def sample_decoy_aa_from_sequence(
     vi_table = (~valid_mask.bool()).long().argsort(dim=1, stable=True)[:, :max_n]
 
     if use_c_rand:
-        import ctypes
-        libc = ctypes.CDLL("libc.so.6")
+        from ..utils.utils import load_libc
+        libc = load_libc()
         libc.srand(1)
         rand_pos = torch.zeros(n_decoys, B, L, dtype=torch.long)
         for pos in range(L):

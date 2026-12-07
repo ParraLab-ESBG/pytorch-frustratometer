@@ -136,3 +136,34 @@ def frustration_loss(
     except ImportError:
         nan = torch.tensor(float("nan"), device=pred_frustration_index.device)
         return nan, nan
+
+
+def load_libc():
+    """Load the platform's C library, for the ``use_c_rand`` decoy streams.
+
+    ``libc.so.6`` is the glibc soname and does not exist on macOS or BSD, so the
+    hardcoded name made ``use_c_rand`` a Linux-only feature. Try the common names
+    in turn and fall back to ctypes' own resolver.
+
+    Note the C ``rand()`` sequence is implementation-defined: a stream generated
+    here matches the LAMMPS/C++ reference only on a platform using the same libc
+    (glibc). Elsewhere it runs and is self-consistent, but will not reproduce the
+    reference decoys.
+    """
+    import ctypes
+    import ctypes.util
+
+    candidates = ["libc.so.6", "libSystem.B.dylib", "libc.dylib", "libc.so"]
+    found = ctypes.util.find_library("c")
+    if found:
+        candidates.append(found)
+    errors = []
+    for name in candidates:
+        try:
+            return ctypes.CDLL(name)
+        except OSError as exc:
+            errors.append(f"{name}: {exc}")
+    raise OSError(
+        "could not load the C library for use_c_rand; tried:\n  "
+        + "\n  ".join(errors)
+    )

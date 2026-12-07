@@ -9,11 +9,11 @@ Pipeline
 --------
 1. Load per-residue singleresidue FrstIndex across frames (ordered structures).
 2. Fit a LOWESS smoother per residue to remove noise (matches R loess()).
-3. Filter residues by frustration range (> quantile) and mean (|mean| > threshold).
+3. Filter residues by frustration range (> quantile) and mean (|mean| >= threshold).
 4. PCA on the filtered residue × frame matrix, keep n_components.
 5. Compute pairwise Spearman or Pearson correlation in PCA space.
-6. Build an undirected NetworkX graph: edge iff |corr| > min_corr AND p <= 0.05.
-7. Run Leiden community detection (nx-cugraph GPU first, leidenalg CPU fallback).
+6. Build an undirected NetworkX graph using the correlation and p-value cutoffs.
+7. Run Leiden community detection (nx-cugraph for CUDA, leidenalg for CPU).
 8. Return graph, community assignments, and per-residue statistics.
 
 All heavy compute (LOWESS, PCA, correlation) runs in PyTorch so it benefits from
@@ -34,6 +34,7 @@ Usage
 from __future__ import annotations
 
 import math
+import json
 from pathlib import Path
 from typing import Sequence
 
@@ -62,21 +63,24 @@ def _find_frustration_files(
     order_list: Sequence[str] | Sequence[Path] | None,
     mode: str,
 ) -> list[Path]:
-    if order_list is not None:
-        return [
-            results_dir / f"{Path(item).stem}.done"
-            / "FrustrationData" / f"{Path(item).stem}.pdb_{mode}"
-            for item in order_list
-        ]
-    return sorted(
-        done_dir / "FrustrationData" / f"{done_dir.name.removesuffix('.done')}.pdb_{mode}"
-        for done_dir in sorted(results_dir.glob("*.done"))
-        if (done_dir / "FrustrationData" /
-            f"{done_dir.name.removesuffix('.done')}.pdb_{mode}").exists()
-    )
+    """Resolve source PDB stems to result tables, preserving mandatory explicit order."""
+    if order_list is None:
+        raise ValueError("Individual-PDB clustering requires --pdb-order-list FILE")
+    names = [Path(str(item).strip()).stem for item in order_list if str(item).strip()]
+    if not names or any(not name for name in names):
+        raise ValueError("--pdb-order-list must contain at least one source PDB path or filename")
+    if len(names) != len(set(names)):
+        raise ValueError("Duplicate PDB stems in --pdb-order-list")
+    paths = [results_dir / f"{name}.done" / "FrustrationData" / f"{name}.pdb_{mode}"
+             for name in names]
+    for path in paths:
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing frustration file derived from PDB order list: {path}")
+    return paths
 
 
 def _load_frame(path: Path) -> pd.Series:
+    """Load one frame with stable trajectory identities when available."""
     df = pd.read_csv(path, sep=r"\s+", comment="#")
     aa_col = "AA" if "AA" in df.columns else None
     labels = (
@@ -84,7 +88,107 @@ def _load_frame(path: Path) -> pd.Series:
          for a, r in zip(df[aa_col], df["Res"])]
         if aa_col else [f"RES_{int(r)}" for r in df["Res"]]
     )
-    return pd.Series(df["FrstIndex"].values, index=labels, dtype=float)
+    if "ResidueIndex" in df.columns and "InsCode" in df.columns:
+        labels = [f"{chain}:{res}{'' if ins == '.' else ins}:{index}"
+                  for chain, res, ins, index in zip(df["ChainRes"], df["Res"],
+                                                    df["InsCode"].fillna("."), df["ResidueIndex"])]
+    series = pd.Series(df["FrstIndex"].values, index=labels, dtype=float)
+    if "ResidueIndex" in df.columns and "InsCode" in df.columns:
+        identities = df[["ChainRes", "Res", "InsCode", "ResidueIndex", "AA"]].copy()
+        identities.index = labels
+        identities["InsCode"] = identities["InsCode"].fillna(".")
+        series.attrs["residue_identities"] = identities
+    return series
+
+
+def _load_pdb_shards(paths: list[Path], order_list) -> pd.DataFrame:
+    """Load an exact ordered set of PDB frame entries from tabular Parquet shards."""
+    from ..data.shard_formats import amino_acid_letters
+    import numpy as np
+
+    if order_list is None:
+        raise ValueError("Individual-PDB shards require --pdb-order-list FILE")
+    names = [Path(str(item).strip()).stem for item in order_list if str(item).strip()]
+    if not names or len(names) != len(set(names)):
+        raise ValueError("PDB order list must contain nonempty, unique filename stems")
+    data = pd.concat([pd.read_parquet(path) for path in paths], ignore_index=True)
+    required = {"entry", "ChainRes", "Res", "AA", "FrstIndex"}
+    if not required.issubset(data.columns) or data[list(required)].isna().any().any():
+        raise ValueError("PDB shards contain missing required columns or values")
+    entries = data[["entry"]].drop_duplicates()
+    entries["Stem"] = entries["entry"].map(lambda value: Path(str(value)).stem)
+    if entries["Stem"].duplicated().any():
+        raise ValueError(f"Ambiguous stored entry stems: {entries.to_dict('records')}")
+    missing, extra = set(names) - set(entries.Stem), set(entries.Stem) - set(names)
+    if missing or extra:
+        raise ValueError(f"PDB entry mismatch: missing={sorted(missing)}, extra={sorted(extra)}")
+    data["Stem"] = data["entry"].map(lambda value: Path(str(value)).stem)
+    data["AA"] = amino_acid_letters(data["AA"])
+    data["InsCode"] = (data["InsCode"].fillna("").astype(str).str.strip().replace(".", "")
+                       if "InsCode" in data else "")
+    if not np.isfinite(data["FrstIndex"].to_numpy(dtype=float)).all():
+        raise ValueError("Nonfinite frustration values in PDB shards")
+    keys = ["ChainRes", "Res", "InsCode"]
+    if data.duplicated(["Stem", *keys]).any():
+        raise ValueError("Duplicate residue/frame rows in PDB shards")
+    columns = [*keys, "AA"] + (["ResidueIndex"] if "ResidueIndex" in data else [])
+    first = data.loc[data.Stem == names[0], columns].sort_values(keys).reset_index(drop=True)
+    values = []
+    for name in names:
+        frame = data.loc[data.Stem == name].sort_values(keys).reset_index(drop=True)
+        if not frame[columns].equals(first):
+            raise ValueError(f"Inconsistent residue identities in frame {name}")
+        values.append(frame.FrstIndex.to_numpy())
+    labels = [f"{row.ChainRes}:{row.Res}{row.InsCode}" for row in first.itertuples()]
+    if len(labels) != len(set(labels)):
+        raise ValueError("Ambiguous residue labels in PDB shards")
+    matrix = pd.DataFrame(np.asarray(values).T, index=labels, columns=range(1, len(names) + 1))
+    first.index = labels
+    matrix.attrs["residue_identities"] = first
+    return matrix
+
+
+def _load_trajectory_shards(results_dir: Path, mode: str) -> pd.DataFrame:
+    """Load committed binary tables in ascending numeric Frame order from the manifest."""
+    from ..data.trajectory_shards import committed_groups, resolve_shard_directory
+
+    metadata = json.loads((results_dir / "trajectory.json").read_text(encoding="utf-8"))
+    manifest = pd.read_csv(results_dir / "frames.tsv", sep="\t")
+    frames = manifest[manifest["Status"].isin(["calculated", "completed"])].copy()
+    frames["Frame"] = pd.to_numeric(frames["Frame"], errors="raise")
+    if frames["Frame"].isna().any() or (frames["Frame"] % 1 != 0).any():
+        raise ValueError("Trajectory frame indices must be finite integers")
+    if frames["Frame"].duplicated().any():
+        raise ValueError("Trajectory manifest contains duplicate frame indices")
+    indices = frames.sort_values("Frame")["Frame"].tolist()
+    tables = []
+    for directory, group in committed_groups(resolve_shard_directory(results_dir, metadata), metadata["Signature"]):
+        for name in group["Tables"]:
+            if not name.startswith(f"shard_{mode}_normal_") and not name.startswith(f"shard_{mode}_large_"):
+                continue
+            path = directory / name
+            table = pd.read_parquet(path) if group["Format"] == "parquet" else pd.read_hdf(path, key=mode)
+            tables.append(table[table["Frame"].isin(indices)])
+    if not tables or not indices:
+        raise ValueError(f"No completed {mode} trajectory data at {results_dir}")
+    data = pd.concat(tables, ignore_index=True)
+    data["Label"] = [f"{chain}:{res}{'' if ins == '.' else ins}:{index}"
+                     for chain, res, ins, index in zip(data["ChainRes"], data["Res"],
+                                                       data["InsCode"], data["ResidueIndex"])]
+    matrix = data.pivot(index="ResidueIndex", columns="Frame", values="FrstIndex").sort_index()
+    matrix = matrix.reindex(columns=indices)
+    if matrix.isna().any().any():
+        raise ValueError("Trajectory cluster input contains missing residue/frame frustration values")
+    labels = data.drop_duplicates("ResidueIndex").set_index("ResidueIndex")["Label"]
+    matrix.index = labels.reindex(matrix.index).tolist()
+    identity_columns = ["ChainRes", "Res", "InsCode", "ResidueIndex", "AA"]
+    identities = data[["Label", *identity_columns]].drop_duplicates()
+    if identities["Label"].duplicated().any() or identities["ResidueIndex"].duplicated().any():
+        raise ValueError("Inconsistent residue identities across trajectory frames")
+    from ..data.shard_formats import amino_acid_letters
+    identities["AA"] = amino_acid_letters(identities["AA"])
+    matrix.attrs["residue_identities"] = identities.set_index("Label")
+    return matrix
 
 
 # ---------------------------------------------------------------------------
@@ -96,6 +200,7 @@ def _lowess_hat_matrix(
     frac: float,
     dtype: torch.dtype,
     device: torch.device,
+    frame_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute the LOWESS hat matrix H [n_frames, n_frames].
 
@@ -106,7 +211,13 @@ def _lowess_hat_matrix(
     Uses degree-1 (linear) tricube-weighted local regression, matching
     R's loess(degree=1, family="gaussian") with no robustness iterations.
     """
-    x = torch.arange(n_frames, dtype=dtype, device=device)
+    x = (torch.arange(n_frames, dtype=dtype, device=device) if frame_indices is None
+         else frame_indices.to(device=device, dtype=dtype))
+    if x.shape != (n_frames,) or (len(x) > 1 and not torch.all(x[1:] > x[:-1])):
+        raise ValueError("LOWESS frame indices must be strictly increasing")
+    # Center/scale the actual grid to avoid poor conditioning at large frame indices.
+    if frame_indices is not None:
+        x = (x - x[0]) / (x[-1] - x[0]).clamp(min=1)
     k = max(1, math.ceil(frac * n_frames))
 
     # Pairwise absolute distances [n_target, n_obs]
@@ -138,6 +249,7 @@ def _lowess_hat_matrix(
 def _lowess_torch(
     data: torch.Tensor,
     frac: float,
+    frame_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Vectorised LOWESS for [n_residues, n_frames] → [n_residues, n_frames].
 
@@ -149,7 +261,7 @@ def _lowess_torch(
     ~8 MB for H alone; at n_frames=5000 it grows to ~200 MB — consider
     chunking if GPU VRAM is limited.
     """
-    H = _lowess_hat_matrix(data.shape[1], frac, data.dtype, data.device)
+    H = _lowess_hat_matrix(data.shape[1], frac, data.dtype, data.device, frame_indices)
     # fitted [n_res, n_frames] = (H [n_frames, n_frames] @ data.T [n_frames, n_res]).T
     return (H @ data.T).T
 
@@ -162,25 +274,33 @@ def _pca_torch(
     data: torch.Tensor,
     n_components: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """PCA via randomised SVD.
+    """PCA via randomised SVD with FactoMineR's default column standardization.
 
     Parameters
     ----------
-    data : [n_samples, n_features]
+    data : [n_residues, n_frames]
+        Each frame column is centered and divided by its population standard
+        deviation across the retained residues, matching PCA(scale.unit=TRUE).
+        As in FactoMineR, standard deviations <= 1e-16 are replaced by 1 so
+        constant columns remain zero after centering.
 
     Returns
     -------
     coords : [n_samples, n_components]  — individual coordinates in PCA space
     explained_ratio : [n_components]    — fraction of variance per component
     """
-    n_samples = data.shape[0]
     mean = data.mean(dim=0)
     centered = data - mean
+    scale = centered.square().mean(dim=0).sqrt()
+    scale = torch.where(scale <= 1e-16, torch.ones_like(scale), scale)
+    standardized = centered / scale
+    total_variance = standardized.square().sum()
+    if not torch.isfinite(total_variance) or total_variance <= 0:
+        raise ValueError("PCA requires finite, nonzero variation across residues")
     q = min(n_components, *centered.shape)
-    U, S, _Vh = torch.pca_lowrank(centered, q=q, center=False, niter=4)
+    U, S, _Vh = torch.pca_lowrank(standardized, q=q, center=False, niter=4)
     coords = U * S.unsqueeze(0)                           # [n_samples, q]
-    total_var = (centered ** 2).sum() / (n_samples - 1)
-    explained = (S ** 2) / (n_samples - 1) / total_var   # [q]
+    explained = S.square() / total_variance              # [q]
     return coords, explained
 
 
@@ -245,27 +365,53 @@ def _correlation_matrix(
 
 
 # ---------------------------------------------------------------------------
-# Leiden community detection (nx-cugraph GPU → leidenalg CPU)
+# Leiden community detection (explicit device selection; no backend fallback)
 # ---------------------------------------------------------------------------
 
 def _leiden_communities(
     G,       # nx.Graph
     resolution: float,
     seed: int,
+    device: str | torch.device = "cpu",
 ) -> list[frozenset]:
-    import networkx as nx
+    """Partition a weighted graph using the selected device's Leiden backend.
+
+    CPU uses the configuration-null-model modularity objective with adjustable
+    resolution, corresponding to cuGraph's generalized modularity objective.
+    The optimizers can produce different partitions despite matching seeds.
+    """
+    if torch.device(device).type == "cuda":
+        import networkx as nx
+        try:
+            import nx_cugraph  # noqa: F401 — registers the backend
+        except ImportError as exc:
+            raise ImportError(
+                "CUDA Leiden clustering requires nx-cugraph; install pytorch-frustratometer[analysis]"
+            ) from exc
+        communities = nx.community.leiden_communities(
+            G, weight="weight", resolution=resolution, seed=seed, backend="cugraph"
+        )
+        return [frozenset(c) for c in communities]
+
     try:
-        import nx_cugraph  # noqa: F401  — registers the "cugraph" backend
+        import igraph as ig
+        import leidenalg
     except ImportError as exc:
         raise ImportError(
-            "nx-cugraph is required for Leiden clustering.\n"
-            "Install it with:  pip install pytorch-frustratometer[analysis]"
+            "CPU Leiden clustering requires igraph and leidenalg; "
+            "install pytorch-frustratometer[analysis-cpu]"
         ) from exc
-
-    communities = nx.community.leiden_communities(
-        G, weight="weight", resolution=resolution, seed=seed
+    nodes = list(G.nodes)
+    indices = {node: index for index, node in enumerate(nodes)}
+    edges = list(G.edges(data=True))
+    graph = ig.Graph(n=len(nodes), edges=[(indices[a], indices[b]) for a, b, _ in edges],
+                     directed=False)
+    partition = leidenalg.find_partition(
+        graph, leidenalg.RBConfigurationVertexPartition,
+        weights=[float(attrs["weight"]) for _, _, attrs in edges],
+        resolution_parameter=resolution, seed=seed,
     )
-    return [frozenset(c) for c in communities]
+    return [frozenset(nodes[index] for index in community) for community in partition]
 
 
 # ---------------------------------------------------------------------------
@@ -287,6 +433,8 @@ def detect_dynamic_clusters(
     device: str | torch.device | None = None,
     random_state: int = 42,
     verbose: bool = True,
+    *,
+    corr_mode: str = "signed",
 ) -> dict:
     """Detect residue modules with correlated dynamic frustration.
 
@@ -295,10 +443,12 @@ def detect_dynamic_clusters(
     Parameters
     ----------
     results_dir : str or Path
-        Directory containing ``*.done/FrustrationData/`` sub-trees.
+        Trajectory results directory with metadata and committed Parquet/HDF5
+        shards, or a directory containing individual-PDB ``*.done`` results.
     order_list : sequence of str/Path, optional
-        Ordered list of PDB paths or stems defining the frame order.
-        Auto-discovers all ``*.done/`` directories when None.
+        Required for individual-PDB results: ordered source PDB paths/names.
+        Each stem identifies its .done result directory; source PDBs are not read.
+        Trajectory results reject this argument and use numeric Frame ordering.
     mode : str
         Frustration mode to read (must be ``"singleresidue"``).
     loess_span : float
@@ -307,19 +457,23 @@ def detect_dynamic_clusters(
         Quantile threshold for the per-residue frustration range filter.
         Residues below this quantile are dropped.  Default 0.70.
     filt_mean : float
-        Drop residues with |mean_frustration| ≤ filt_mean.  Default 0.15.
+        Drop residues with |mean_frustration| < filt_mean. Zero retains all means. Default 0.15.
     n_components : int
         PCA components to retain.  Default 10.
     min_corr : float
-        Minimum |correlation| for a graph edge.  Default 0.95.
+        Strict correlation cutoff for a graph edge. Default 0.95.
+    corr_mode : str
+        Signed mode (default) keeps correlations above a nonnegative cutoff
+        or below a negative cutoff. Absolute mode keeps magnitudes above it.
     leiden_resolution : float
-        Leiden CPM resolution parameter.  Default 1.0.
+        Leiden generalized-modularity resolution parameter. Default 1.0.
     corr_type : str
         ``"spearman"`` (default) or ``"pearson"``.
     p_threshold : float
         Maximum p-value for a graph edge.  Default 0.05.
     device : str or torch.device, optional
-        PyTorch device for heavy compute (LOWESS, PCA, correlation).
+        PyTorch device for LOWESS, PCA and correlation; CUDA also selects GPU
+        Leiden, while non-CUDA devices use the CPU leidenalg backend.
         Defaults to CUDA if available, else CPU.
     random_state : int
         Random seed.  Default 42.
@@ -344,6 +498,8 @@ def detect_dynamic_clusters(
         Plus all input parameters for reproducibility.
     """
     import networkx as nx
+    if corr_mode not in ("signed", "absolute"):
+        raise ValueError(f"Unknown correlation cutoff mode: {corr_mode!r}")
 
     if mode != "singleresidue":
         raise ValueError(
@@ -363,23 +519,26 @@ def detect_dynamic_clusters(
     if verbose:
         print("Loading frustration data ...", flush=True)
 
-    paths = _find_frustration_files(results_dir, order_list, mode)
-    missing = [p for p in paths if not p.exists()]
-    if missing:
-        raise FileNotFoundError(
-            f"{len(missing)} frustration file(s) not found, e.g.:\n  {missing[0]}"
-        )
-    if not paths:
-        raise FileNotFoundError(
-            f"No singleresidue frustration files found under {results_dir}"
-        )
-
-    s0 = _load_frame(paths[0])
-    residue_labels = s0.index.tolist()
-
-    frames_np = [s0.values] + [
-        _load_frame(p).reindex(residue_labels).values for p in paths[1:]
-    ]
+    frame_indices = None
+    shards = []
+    metadata_path = results_dir / "trajectory.json"
+    if metadata_path.is_file() and json.loads(metadata_path.read_text()).get("Schema") == 2:
+        if order_list is not None:
+            raise ValueError("Trajectory results are ordered by Frame; --pdb-order-list is only for individual-PDB results")
+        matrix = _load_trajectory_shards(results_dir, mode)
+        frame_indices = torch.tensor(matrix.columns.tolist())
+        residue_labels = matrix.index.tolist()
+        frames_np = matrix.T.values
+    elif (shards := sorted(results_dir.glob("shard_singleresidue_normal_*.parquet")) +
+                    sorted(results_dir.glob("shard_singleresidue_large_*.parquet"))):
+        matrix = _load_pdb_shards(shards, order_list)
+        residue_labels = matrix.index.tolist()
+        frames_np = matrix.T.values
+    else:
+        paths = _find_frustration_files(results_dir, order_list, mode)
+        s0 = _load_frame(paths[0])
+        residue_labels = s0.index.tolist()
+        frames_np = [s0.values] + [_load_frame(p).reindex(residue_labels).values for p in paths[1:]]
     # data: [n_residues, n_frames]
     data = torch.tensor(
         pd.DataFrame(frames_np).T.values,  # align via DataFrame
@@ -390,8 +549,15 @@ def detect_dynamic_clusters(
     frustra_data = pd.DataFrame(
         data.cpu().numpy(),
         index=residue_labels,
-        columns=[f"frame_{i+1}" for i in range(n_frames)],
+        columns=([f"frame_{int(i)}" for i in frame_indices] if frame_indices is not None
+                 else [f"frame_{i+1}" for i in range(n_frames)]),
     )
+    if frame_indices is not None or shards:
+        frustra_data.attrs.update(matrix.attrs)
+    else:
+        frustra_data.attrs.update(s0.attrs)
+    frustra_data.attrs["frame_indices"] = (
+        frame_indices.cpu().numpy() if frame_indices is not None else list(range(1, n_frames + 1)))
 
     if verbose:
         print(f"  {n_residues} residues × {n_frames} frames on {device}", flush=True)
@@ -402,7 +568,7 @@ def detect_dynamic_clusters(
     if verbose:
         print("Fitting LOWESS smoother (vectorised) ...", flush=True)
 
-    fitted = _lowess_torch(data, frac=loess_span)  # [n_res, n_frames]
+    fitted = _lowess_torch(data, frac=loess_span, frame_indices=frame_indices)  # [n_res, n_frames]
 
     frst_range = fitted.max(dim=1).values - fitted.min(dim=1).values  # [n_res]
     means      = fitted.mean(dim=1)                                    # [n_res]
@@ -412,13 +578,13 @@ def detect_dynamic_clusters(
     # 3. Filter residues by range quantile and mean magnitude
     # ------------------------------------------------------------------
     range_threshold = torch.quantile(frst_range, min_frst_range)
-    keep_mask = (frst_range > range_threshold) & (means.abs() > filt_mean)  # [n_res]
+    keep_mask = (frst_range > range_threshold) & (means.abs() >= filt_mean)  # [n_res]
 
     n_kept = int(keep_mask.sum())
     if verbose:
         print(
             f"  Kept {n_kept}/{n_residues} residues "
-            f"(range > {range_threshold:.3f}, |mean| > {filt_mean})",
+            f"(range > {range_threshold:.3f}, |mean| >= {filt_mean})",
             flush=True,
         )
     if n_kept < 2:
@@ -437,7 +603,7 @@ def detect_dynamic_clusters(
     )
 
     # ------------------------------------------------------------------
-    # 4. PCA (randomised SVD, GPU-friendly)
+    # 4. PCA (standardize frame columns, then randomized SVD)
     # ------------------------------------------------------------------
     if verbose:
         print("Running PCA ...", flush=True)
@@ -461,7 +627,7 @@ def detect_dynamic_clusters(
     corr_mat, p_mat = _correlation_matrix(coords, corr_type)  # [n_kept, n_kept]
 
     # ------------------------------------------------------------------
-    # 6. Build graph: upper-triangle edges with |corr| > min_corr AND p <= thr
+    # 6. Build graph from upper-triangle correlations and p-values
     # ------------------------------------------------------------------
     if verbose:
         print("Building correlation graph ...", flush=True)
@@ -469,7 +635,13 @@ def detect_dynamic_clusters(
     rows_idx, cols_idx = torch.triu_indices(n_kept, n_kept, offset=1, device=device)
     c_vals = corr_mat[rows_idx, cols_idx]
     p_vals = p_mat[rows_idx, cols_idx]
-    edge_mask = (c_vals.abs() > min_corr) & (p_vals <= p_threshold)
+    if corr_mode == "absolute":
+        passes_cutoff = c_vals.abs() > min_corr
+    elif min_corr < 0:
+        passes_cutoff = c_vals < min_corr
+    else:
+        passes_cutoff = c_vals > min_corr
+    edge_mask = passes_cutoff & (p_vals <= p_threshold)
 
     G = nx.Graph()
     G.add_nodes_from(kept_labels)
@@ -502,7 +674,7 @@ def detect_dynamic_clusters(
             G, [], {}, frustra_data, frustra_filtered, fitted,
             means, frst_range, sds, corr_mat, p_mat,
             loess_span, min_frst_range, filt_mean, n_comp,
-            min_corr, leiden_resolution, corr_type, p_threshold,
+            min_corr, leiden_resolution, corr_type, p_threshold, corr_mode,
         )
 
     # ------------------------------------------------------------------
@@ -511,7 +683,8 @@ def detect_dynamic_clusters(
     if verbose:
         print("Running Leiden clustering ...", flush=True)
 
-    communities = _leiden_communities(G, resolution=leiden_resolution, seed=random_state)
+    communities = _leiden_communities(G, resolution=leiden_resolution, seed=random_state,
+                                     device=device)
     node_community = {
         node: cid
         for cid, community in enumerate(communities)
@@ -526,7 +699,7 @@ def detect_dynamic_clusters(
         frustra_data, frustra_filtered, fitted,
         means, frst_range, sds, corr_mat, p_mat,
         loess_span, min_frst_range, filt_mean, n_comp,
-        min_corr, leiden_resolution, corr_type, p_threshold,
+        min_corr, leiden_resolution, corr_type, p_threshold, corr_mode,
     )
 
 
@@ -535,7 +708,7 @@ def _build_result(
     frustra_data, frustra_filtered, fitted,
     means, frst_range, sds, corr_mat, p_mat,
     loess_span, min_frst_range, filt_mean, n_components,
-    min_corr, leiden_resolution, corr_type, p_threshold,
+    min_corr, leiden_resolution, corr_type, p_threshold, corr_mode,
 ) -> dict:
     return {
         "graph":            G,
@@ -555,6 +728,7 @@ def _build_result(
         "filt_mean":         filt_mean,
         "n_components":      n_components,
         "min_corr":          min_corr,
+        "corr_mode":         corr_mode,
         "leiden_resolution": leiden_resolution,
         "corr_type":         corr_type,
         "p_threshold":       p_threshold,
@@ -564,6 +738,25 @@ def _build_result(
 # ---------------------------------------------------------------------------
 # Accessors (matching FrustratometeR's get_clusters() / get_frustration())
 # ---------------------------------------------------------------------------
+
+def cluster_node_labels(result: dict) -> dict[str, str]:
+    """Map graph IDs to the amino acid and author number shown in the cluster table."""
+    nodes = [node for community in result["communities"] for node in sorted(community)]
+    return dict(zip(nodes, (f"{row.AA}{row.Res}" for row in get_clusters(result).itertuples()),
+                    strict=True))
+
+
+def cluster_edges(result: dict) -> pd.DataFrame:
+    """Export each edge used by Leiden once, in stable endpoint order."""
+    graph = result["graph"]
+    labels = cluster_node_labels(result)
+    clusters = result["node_community"]
+    rows = [(a, b, labels[a], labels[b], clusters[a], clusters[b],
+             graph[a][b]["corr"], result["corr_type"])
+            for a, b in sorted(tuple(sorted(pair)) for pair in graph.edges)]
+    return pd.DataFrame(rows, columns=["Node1", "Node2", "Residue1", "Residue2",
+                                       "Cluster1", "Cluster2", "Correlation", "Method"])
+
 
 def get_clusters(result: dict, clusters: list[int] | str = "all") -> pd.DataFrame:
     """Return a DataFrame of residue cluster membership.
@@ -583,8 +776,12 @@ def get_clusters(result: dict, clusters: list[int] | str = "all") -> pd.DataFram
     -------
     DataFrame with columns: AA, Res, Cluster, Mean, Sd, FrstRange
     """
+    columns = ["AA", "Res", "Cluster", "Mean", "Sd", "FrstRange"]
+    identities = result["frustra_data"].attrs.get("residue_identities")
+    if identities is not None:
+        columns += [name for name in ("ChainRes", "InsCode", "ResidueIndex") if name in identities]
     if not result.get("communities"):
-        return pd.DataFrame(columns=["AA", "Res", "Cluster", "Mean", "Sd", "FrstRange"])
+        return pd.DataFrame(columns=columns)
 
     residue_labels = list(result["frustra_data"].index)
     label_to_idx   = {lab: i for i, lab in enumerate(residue_labels)}
@@ -593,21 +790,27 @@ def get_clusters(result: dict, clusters: list[int] | str = "all") -> pd.DataFram
     frst_range = result["frst_range"]
 
     rows = []
+    identities = result["frustra_data"].attrs.get("residue_identities")
     for cid, community in enumerate(result["communities"]):
         if clusters != "all" and cid not in clusters:
             continue
         for node in sorted(community):
             parts = node.rsplit("_", 1)
             aa3 = parts[0] if len(parts) == 2 else node
-            res = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else -1
+            res = int(parts[1]) if identities is None and len(parts) == 2 else None
+            identity = identities.loc[node].to_dict() if identities is not None else None
+            if identity is None and res is None:
+                raise ValueError(f"Missing residue identity for {node}")
             idx = label_to_idx.get(node)
             rows.append({
-                "AA":        aa3,
+                "AA":        {v: k for k, v in _AA1_TO_AA3.items()}.get(aa3, "X"),
                 "Res":       res,
                 "Cluster":   cid,
                 "Mean":      means[idx].item()      if idx is not None else float("nan"),
                 "Sd":        sds[idx].item()        if idx is not None else float("nan"),
                 "FrstRange": frst_range[idx].item() if idx is not None else float("nan"),
             })
+            if identity is not None:
+                rows[-1].update(identity)
 
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=columns)

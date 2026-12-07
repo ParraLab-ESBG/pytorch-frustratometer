@@ -30,10 +30,11 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+import matplotlib.patches as mpatches
 from matplotlib.colors import TwoSlopeNorm
 
 from .common import (
-    PALETTE, LO_SR, HI_SR, fi_class, compute_metrics,
+    PALETTE, LO_SR, HI_SR, LO_PAIR, HI_PAIR, fi_class, compute_metrics,
     draw_kde, draw_confusion, draw_scatter_hexbin,
     CMAP_FI, CLASS_COLORS,
 )
@@ -43,14 +44,19 @@ _FORMATS = ["png"]   # extend to e.g. ["png", "svg"] to match singleresidue.py
 
 def _savefig(fig, path: Path, dpi: int = 150) -> None:
     """Save fig in every format listed in _FORMATS (mirroring singleresidue._savefig)."""
-    stem = Path(path).with_suffix("")
+    p = Path(path)
+    # Strip only a known output-format extension — pathlib's with_suffix() treats the
+    # whole ".pdb_mutate_res_..." chunk as one suffix and would mangle multi-dot names.
+    _known = {f.lower() for f in _FORMATS + ["pdf", "svg", "eps", "ps"]}
+    _last_ext = p.name.rsplit(".", 1)[-1].lower() if "." in p.name else ""
+    name_base = p.name.rsplit(".", 1)[0] if _last_ext in _known else p.name
     try:
         for fmt in _FORMATS:
-            p = stem.with_suffix(f".{fmt}")
+            out = p.parent / f"{name_base}.{fmt}"
             kw = {"bbox_inches": "tight"}
             if fmt.lower() not in ("svg", "pdf", "eps", "ps"):
                 kw["dpi"] = dpi
-            fig.savefig(p, **kw)
+            fig.savefig(out, **kw)
     finally:
         plt.close(fig)
 
@@ -762,9 +768,12 @@ def plot_scanning_heatmap(fi_mat, wt_aa_indices, res_nums, wt_aas,
         # Size the right column to hold a square scatter at ~40% of figure height.
         fig_h_ov       = 7.5
         right_col_in   = max(3.5, fig_h_ov * 0.40)
-        right_w        = max(n_gly_pos + 2, int(right_col_in * len(wt_idx) / w_fi))
+        # w_left is the FI heatmap's width in inches for len(wt_idx) columns, so
+        # right_col_in * len(wt_idx) / w_left converts the desired right-panel width
+        # back into column units for width_ratios.
+        right_w        = max(n_gly_pos + 2, int(right_col_in * len(wt_idx) / w_left))
         w_ov_right     = right_col_in + 0.8  # extra for colorbar
-        fig_ov         = plt.figure(figsize=(w_fi + w_ov_right + 1.0, fig_h_ov),
+        fig_ov         = plt.figure(figsize=(w_left + w_ov_right + 1.0, fig_h_ov),
                                     layout="constrained")
         gs_ov          = fig_ov.add_gridspec(
             2, 2,
@@ -1348,6 +1357,286 @@ def load_pred(path: Path) -> pd.DataFrame | None:
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
+
+_AA_3LETTER = {
+    "A": "ALA", "C": "CYS", "D": "ASP", "E": "GLU", "F": "PHE",
+    "G": "GLY", "H": "HIS", "I": "ILE", "K": "LYS", "L": "LEU",
+    "M": "MET", "N": "ASN", "P": "PRO", "Q": "GLN", "R": "ARG",
+    "S": "SER", "T": "THR", "V": "VAL", "W": "TRP", "Y": "TYR",
+}
+
+
+def plot_delta_frus(
+    stem: str,
+    res_num: int,
+    dmfs_file,
+    out_dir,
+    *,
+    chain: str | None = None,
+    savefig=None,
+    figsize=(7.4, 6.0),
+):
+    """Change in single-residue frustration relative to the native amino acid.
+
+    Reproduces FrustratometeR's ``plot_delta_frus``: for one position, every
+    substitution is drawn at ``FrstIndex - FrstIndex(native)``, so the native sits at
+    zero and the plot reads as "which substitutions would make this position more or
+    less frustrated than it already is".
+
+    Following FrustratometeR, the *colour* comes from the substitution's absolute
+    frustration class while the *height* is the delta — so a mutation can sit well
+    above zero and still be coloured neutral if its absolute index never clears the
+    minimally-frustrated threshold.
+
+    ``dmfs_file`` is a ``*_singleresidue_mutations`` table
+    (Res, ChainRes, AA_native, AA_mutant, FrstIndex).
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    df = pd.read_csv(dmfs_file, sep=r"\s+")
+    df["Res"] = pd.to_numeric(df["Res"], errors="coerce")
+    sel = df[df["Res"] == res_num]
+    if chain is not None and "ChainRes" in sel:
+        sel = sel[sel["ChainRes"].astype(str) == str(chain)]
+    if sel.empty:
+        raise ValueError(f"residue {res_num} not found in {Path(dmfs_file).name}")
+
+    native_aa = str(sel["AA_native"].iloc[0])
+    nat_rows  = sel[sel["AA_mutant"].astype(str) == native_aa]
+    if nat_rows.empty:
+        raise ValueError(f"native {native_aa} missing from the scan at residue {res_num}")
+    fi_native = float(nat_rows["FrstIndex"].iloc[0])
+
+    aa    = sel["AA_mutant"].astype(str).to_numpy()
+    fi    = sel["FrstIndex"].to_numpy(dtype=float)   # absolute — drives the colour
+    delta = fi - fi_native                           # plotted height
+
+    c_hf, c_neu, c_mf = (tuple(CLASS_COLORS[0]), tuple(CLASS_COLORS[1]),
+                         tuple(CLASS_COLORS[2]))
+    native_color = (0.0, 0.38, 0.72)
+    colors = [native_color if a == native_aa
+              else (c_hf if f <= LO_SR else c_mf if f >= HI_SR else c_neu)
+              for a, f in zip(aa, fi)]
+
+    FS = 13   # same type scale as the contact figures in contact_mutations.py
+    fig, ax = plt.subplots(figsize=figsize)
+    ax.axhline(0.0, color="#444444", linewidth=1.0, linestyle="-", zorder=1)
+
+    # Violin of the 20 deltas, matching the contact figures' styling.
+    parts = ax.violinplot(delta, positions=[0.0], widths=0.72,
+                          showextrema=False, showmedians=False)
+    for pc in parts["bodies"]:
+        pc.set_facecolor("#d0d0d0")
+        pc.set_edgecolor("#888888")
+        pc.set_alpha(0.55)
+        pc.set_zorder(2)
+    ax.hlines(float(np.median(delta)), -0.28, 0.28, color="black", lw=2.0, zorder=5)
+
+    # Letters sit on the violin. Cycle neighbours-in-y through a few narrow columns so
+    # they don't overlap; a monotonic rank offset would draw a diagonal and imply that
+    # the x position means something.
+    #
+    # The offset is scaled by the violin's own half-width at each point's height, read
+    # back off the drawn path. A fixed offset pushes the extreme values (which are where
+    # the violin is narrowest) outside the body entirely.
+    _verts = parts["bodies"][0].get_paths()[0].vertices
+    _right = _verts[_verts[:, 0] >= 0.0]
+    if len(_right) >= 2:
+        _right = _right[np.argsort(_right[:, 1])]
+        halfw = np.interp(delta, _right[:, 1], _right[:, 0])
+    else:
+        halfw = np.full_like(delta, 0.2)
+    amp = np.minimum(halfw * 0.70, 0.14)   # cap keeps the dense middle tightly packed
+
+    _pat   = np.array([-1.0, -0.35, 0.35, 1.0])
+    rank   = np.argsort(np.argsort(delta))
+    jitter = _pat[rank % len(_pat)] * amp
+    order  = np.argsort(aa == native_aa)   # native drawn last, on top
+    for i in order:
+        ax.text(jitter[i], delta[i], aa[i], ha="center", va="center",
+                fontsize=FS if aa[i] == native_aa else FS - 3, color=colors[i],
+                fontweight="bold", zorder=10 if aa[i] == native_aa else 6)
+
+    lim = max(4.0, float(np.abs(delta).max()) * 1.05)
+    ax.set_ylim(-lim, lim)
+    ax.set_xlim(-0.6, 0.6)
+    ax.set_xticks([0.0])
+    ax.set_xticklabels([f"{_AA_3LETTER.get(native_aa, native_aa)} {res_num}"
+                        + (f" {chain}" if chain else "")],
+                       fontsize=FS, fontweight="bold")
+    ax.tick_params(axis="y", labelsize=FS)
+    for lab in ax.get_yticklabels():
+        lab.set_fontweight("bold")
+    ax.set_xlabel("Residue Position", fontsize=FS + 1, labelpad=8, fontweight="bold")
+    ax.set_ylabel("Delta Frustration", fontsize=FS + 1, labelpad=8, fontweight="bold")
+    ax.set_title(f"Delta Frustration of residue "
+                 f"{_AA_3LETTER.get(native_aa, native_aa)}_{res_num}",
+                 fontsize=FS + 2, pad=26, fontweight="bold")
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.spines["left"].set_linewidth(1.5)
+    ax.spines["bottom"].set_linewidth(1.5)
+
+    ax.legend(handles=[
+        mpatches.Patch(color=c_mf,         label=f"Minimally (FI ≥ {HI_SR})"),
+        mpatches.Patch(color=c_neu,        label="Neutral"),
+        mpatches.Patch(color=c_hf,         label=f"Highly (FI ≤ {LO_SR})"),
+        mpatches.Patch(color=native_color, label="Native"),
+    ], loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=4, fontsize=FS - 1,
+       frameon=False, handlelength=1.1, handletextpad=0.5, columnspacing=1.6,
+       borderaxespad=0.0)
+
+    fig.tight_layout()
+    if savefig is None:
+        savefig = _savefig
+    tag = f"{native_aa}{res_num}" + (f"_{chain}" if chain else "")
+    outfile = out_dir / f"{stem}_delta_frus_{tag}.png"
+    savefig(fig, outfile)
+    print(f"Figure saved to {outfile}")
+    return ax
+
+
+def plot_mutate_res(
+    scan_fi,
+    residue_idx: int,
+    native_aa_idx: int,
+    *,
+    res_num: int | None = None,
+    stem: str = "",
+    mode: str = "singleresidue",
+    ax=None,
+    figsize=(7, 4),
+):
+    """Reproduce FrustratometeR's ``plot_mutate_res`` (singleresidue mode) in seaborn/matplotlib.
+
+    Plots the frustration index for each of the 20 amino acid variants at a
+    single residue position, coloured by frustration class.  The native amino
+    acid is highlighted in blue.
+
+    Parameters
+    ----------
+    scan_fi : array-like, shape [L, 20] or [20]
+        ``ScanFrstIndex`` matrix (or a single row for one residue).
+    residue_idx : int
+        0-based row index into ``scan_fi`` (ignored when ``scan_fi`` is 1-D).
+    native_aa_idx : int
+        0-based index into ``_AA_ORDER`` (``"ACDEFGHIKLMNPQRSTVWY"``) for the
+        native amino acid.
+    res_num : int, optional
+        Residue number shown in the title (defaults to ``residue_idx + 1``).
+    stem : str
+        Protein name for the plot title.
+    mode : str
+        ``"singleresidue"`` (default) or ``"mutational"``/``"configurational"``;
+        controls the HF/MF threshold lines.
+    ax : matplotlib.axes.Axes, optional
+        Existing axes to draw into.  A new figure is created when ``None``.
+    figsize : tuple
+        Figure size used when creating a new axes.
+
+    Returns
+    -------
+    ax : matplotlib.axes.Axes
+    """
+    import seaborn as sns
+
+    scan_fi = np.asarray(scan_fi, dtype=np.float32)
+    if scan_fi.ndim == 2:
+        row = scan_fi[residue_idx]
+    else:
+        row = scan_fi  # already 1-D [20]
+
+    lo = LO_SR if mode == "singleresidue" else LO_PAIR
+    hi = HI_SR if mode == "singleresidue" else HI_PAIR
+
+    # ── build per-AA data ──────────────────────────────────────────────────────
+    aa_1 = list(_AA_ORDER)
+    aa_3 = [_AA_3LETTER[a] for a in aa_1]
+    fi   = row.tolist()
+
+    classes = []
+    for f in fi:
+        if f <= lo:
+            classes.append("Highly frustrated")
+        elif f >= hi:
+            classes.append("Minimally frustrated")
+        else:
+            classes.append("Neutral")
+
+    is_native = [i == native_aa_idx for i in range(20)]
+
+    color_map = {
+        "Highly frustrated":   tuple(CLASS_COLORS[0]),
+        "Neutral":             tuple(CLASS_COLORS[1]),
+        "Minimally frustrated": tuple(CLASS_COLORS[2]),
+    }
+    native_color = (0.0, 0.38, 0.72)  # blue, matching FrustratometeR
+
+    point_colors = [
+        native_color if is_native[i] else color_map[classes[i]]
+        for i in range(20)
+    ]
+
+    # ── native marker on top ───────────────────────────────────────────────────
+    order = sorted(range(20), key=lambda i: (1 if is_native[i] else 0))
+    aa_3_ord   = [aa_3[i]          for i in order]
+    fi_ord     = [fi[i]            for i in order]
+    col_ord    = [point_colors[i]  for i in order]
+    nat_ord    = [is_native[i]     for i in order]
+
+    # ── axes ──────────────────────────────────────────────────────────────────
+    if ax is None:
+        fig, ax = plt.subplots(figsize=figsize)
+
+    # threshold guide lines
+    ax.axhline(lo, color=tuple(CLASS_COLORS[0]), linestyle="--",
+               linewidth=0.9, alpha=0.75, zorder=0)
+    ax.axhline(hi, color=tuple(CLASS_COLORS[2]), linestyle="--",
+               linewidth=0.9, alpha=0.75, zorder=0)
+
+    # scatter — non-native first, native last (so it's on top)
+    for i in range(len(aa_3_ord)):
+        ms = 90 if nat_ord[i] else 55
+        ec = "black" if nat_ord[i] else "none"
+        lw = 0.8  if nat_ord[i] else 0.0
+        ax.scatter(aa_3_ord[i], fi_ord[i],
+                   color=col_ord[i], s=ms, edgecolors=ec, linewidths=lw,
+                   zorder=2 if nat_ord[i] else 1)
+
+    # ── legend ────────────────────────────────────────────────────────────────
+    import matplotlib.patches as mpatches
+    handles = [
+        mpatches.Patch(color=color_map["Minimally frustrated"], label="Minimally frustrated"),
+        mpatches.Patch(color=color_map["Neutral"],              label="Neutral"),
+        mpatches.Patch(color=color_map["Highly frustrated"],    label="Highly frustrated"),
+        mpatches.Patch(color=native_color,                       label="Native"),
+    ]
+    ax.legend(handles=handles, fontsize=8, loc="upper right",
+              framealpha=0.85, edgecolor="none")
+
+    # ── labels & style ────────────────────────────────────────────────────────
+    if res_num is None:
+        res_num = residue_idx + 1
+    native_1 = aa_1[native_aa_idx]
+    native_3 = _AA_3LETTER[native_1]
+
+    ax.set_xlabel("Residue", fontsize=10)
+    ax.set_ylabel("Frustration Index", fontsize=10)
+    ax.set_title(
+        f"Frustration of the 20 variants at position {res_num}"
+        + (f" of {stem}" if stem else "")
+        + f"  [native: {native_3}]",
+        fontsize=10,
+    )
+    ax.set_ylim(-4, 4)
+    ax.set_yticks(np.arange(-4, 4.5, 0.5))
+    ax.tick_params(axis="x", rotation=90, labelsize=8)
+    ax.tick_params(axis="y", labelsize=8)
+
+    sns.despine(ax=ax)
+    ax.figure.tight_layout()
+    return ax
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__,

@@ -116,6 +116,12 @@ class FrustratometerDataset(Dataset):
 
             structure = Path(structure)
 
+            # Fast path for paths from a path list or directory traversal: trust the
+            # extension and skip is_file() — avoids stat() storms on large GPFS path lists.
+            if level > 0 and structure.suffix in ('.pdb', '.cif'):
+                self.data.append((structure, c_id))
+                continue
+
             if structure.is_file():
                 if structure.suffix in ('.pdb', '.cif'):
                     self.data.append((structure, c_id))
@@ -125,7 +131,9 @@ class FrustratometerDataset(Dataset):
                     # are skipped — output files like .pdb_singleresidue can have
                     # millions of lines and would OOM if opened as text.
                     # Line format: "path" or "path,chain"
-                    n_found = n_missing = 0
+                    # Existence is NOT checked here — doing so on large path lists
+                    # (e.g. millions of entries on a network filesystem) causes massive
+                    # stat() storms. Missing paths surface naturally at load time.
                     with structure.open() as fh:
                         for line in fh:
                             line = line.rstrip()
@@ -138,18 +146,7 @@ class FrustratometerDataset(Dataset):
                             else:
                                 p = Path(line)
                                 c = None
-                            if not p.exists():
-                                import warnings
-                                warnings.warn(f"Path not found (skipping): {p}")
-                                n_missing += 1
-                            else:
-                                stack.append((p, c, level + 1))
-                                n_found += 1
-                    if n_missing:
-                        import warnings
-                        warnings.warn(
-                            f"{structure}: {n_missing} path(s) not found, {n_found} loaded."
-                        )
+                            stack.append((p, c, level + 1))
 
             elif structure.is_dir():
                 if level == 0:
@@ -187,6 +184,10 @@ class FrustratometerDataset(Dataset):
     def __getitem__(self, idx):
         import time as _time
         original_file, chain_id = self.data[idx]
+        if not Path(original_file).exists():
+            import warnings
+            warnings.warn(f"Path not found (skipping): {original_file}")
+            return None
         structure_file = original_file            # may be replaced with completed PDB for loading
 
         trust_all_atoms = False
@@ -391,6 +392,10 @@ def collate_frustratometer(batch):
     list_fields: dict[str, list] = {}
     tensor_fields: dict[str, list] = {}
     
+
+    batch = [item for item in batch if item is not None]
+    if not batch:
+        return None
 
     for item in batch:
         for key, value in item.items():

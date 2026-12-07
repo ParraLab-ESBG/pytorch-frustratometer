@@ -1,20 +1,47 @@
 # Frustratometer reference outputs
 
 Reference outputs for `tests/test_frustratometer_parity.py`, from the AWSEM Frustratometer. Its `SeqDist`
-option (3 or 12) changes only which residue pairs count toward the residue density:
-- `SeqDist=3`: same-chain pairs with `|i-j| >= 2`;
-- `SeqDist=12`: same-chain pairs with `|i-j| >= 13`.
+option (3 or 12) changes only which residue pairs count toward the residue density -- not the contacts.
+The contacts are the same at both values: `|i-j| >= 2` within a chain, closer than 9.5 A. Pairs of
+residues in different chains count toward the density at any separation.
 
-Pairs of residues in different chains count at any separation. The contacts are the same at both values:
-`|i-j| >= 2` within a chain, closer than 9.5 A.
+**These files do not all come from the same era, and `SeqDist=3` means different things in each.**
+Measured by running frustratometeR 0.1.0 directly (2026-11-26, `1l63.pdb`, electrostatics off):
 
-| Directory | Source | Structure | Electrostatics K | `SeqDist` | `burial_min_sep` |
-|---|---|---|---|---|---|
-| `1r69_kelec_4.15_seqsep_3` | web server | `1r69.pdb` | 4.15 | 3 | 2 |
-| `1l63_kelec_0_seqsep_3` | web server | `1l63.pdb` | 0 (off) | 3 | 2 |
-| `1l63_kelec_0_seqsep_12` | web server | `1l63.pdb` | 0 (off) | 12 | 13 |
-| `1r69_split_kelec_0_seqsep_3` | R package, `SeqDist=3` binary of commit 11edd32 | `1r69_split.pdb` | off | 3 | 2 |
-| `1r69_split_kelec_0_seqsep_12` | R package | `1r69_split.pdb` | off | 12 | 13 |
+- **Current frustratometeR** uses `burial_min_sep = SeqDist` for both values, with no exception:
+  `SeqDist=3` reproduces at `burial_min_sep=3` and `SeqDist=12` at `burial_min_sep=12`, each to
+  5e-4 -- the files' 3-decimal precision -- on `DensityRes` *and* `NativeEnergy`, in all three modes.
+- **The AWSEM Frustratometer web server, and the R package's 2020 `lmp_serial_3` binary**, instead
+  count same-chain pairs with `|i-j| >= 2` at `SeqDist=3`, which is `burial_min_sep=1`. That is the
+  published AWSEM definition: the local density excludes only the i±1 sequence neighbours.
+
+So the three `*_seqsep_3` directories below record AWSEM-era behaviour and **do not** match what
+current frustratometeR produces at `SeqDist=3` -- a fresh run differs from `1l63_kelec_0_seqsep_3`
+by 3.008 (`DensityRes`), 2.934 (`NativeEnergy`) and 3.253 (`FrstIndex`). The `*_seqsep_12`
+directories do *agree* with the current release -- a fresh `SeqDist=12` run differs from
+`1l63_kelec_0_seqsep_12` by **0.0000 on every column** -- but that says nothing about where they
+came from: `SeqDist=12` agrees with either convention for free, because `|i-j| > 12` and
+`|i-j| >= 13` are the same filter. The Source column below is the authority on provenance.
+
+They are kept because the AWSEM density is a real behaviour worth a regression fixture, and PTF's
+`burial_min_sep=1` default implements it deliberately. They are simply not frustratometeR parity
+references, and the tests that use them are named accordingly. See
+ParraLab-ESBG/pytorch-frustratometer#1.
+
+| Directory | Source | Structure | Electrostatics K | `SeqDist` | reproduced at `burial_min_sep` | agrees with current FR? |
+|---|---|---|---|---|---|---|
+| `1r69_kelec_4.15_seqsep_3` | web server | `1r69.pdb` | 4.15 | 3 | 1 | no -- AWSEM-era |
+| `1l63_kelec_0_seqsep_3` | web server | `1l63.pdb` | 0 (off) | 3 | 1 | no -- AWSEM-era |
+| `1l63_kelec_0_seqsep_12` | web server | `1l63.pdb` | 0 (off) | 12 | 12 | yes, but `SeqDist=12` cannot discriminate |
+| `1r69_split_kelec_0_seqsep_3` | R package, `SeqDist=3` binary of commit 11edd32 (2020) | `1r69_split.pdb` | off | 3 | 1 | no -- AWSEM-era |
+| `1r69_split_kelec_0_seqsep_12` | R package | `1r69_split.pdb` | off | 12 | 12 | yes, same caveat |
+
+The `burial_min_sep` column previously read 2 and 13, describing the separations as `>=`. The code
+applies `|i-j| > burial_min_sep`, so the same filters are 1 and 12; the old values read as an
+off-by-one and were reported as such in #1.
+
+Note that `SeqDist=12` cannot distinguish the two conventions -- `|i-j| > 12` and `|i-j| >= 13` are
+the same filter -- so the `*_seqsep_12` fixtures agree with both and only `SeqDist=3` separates them.
 
 ## Sources
 

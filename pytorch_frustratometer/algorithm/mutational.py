@@ -82,8 +82,8 @@ def sample_mutational_decoys(
 
     # ── sequence distribution ────────────────────────────────────────────────
     if use_c_rand:
-        import ctypes
-        libc = ctypes.CDLL("libc.so.6")
+        from ..utils.utils import load_libc
+        libc = load_libc()
         libc.srand(1)
         aa_cpu = aa_type.cpu()
         valid_cpu = [vi.cpu() for vi in valid_indices]
@@ -883,7 +883,9 @@ class MutationalMixin:
             all_e   = mut_data["energies"][i].cpu().float()
             all_aas = mut_data["aas"].cpu()
             nat_e   = result["_mutational_native_energy"][i].cpu().float()
-            ei      = batch["edge_index"][i]
+            # .cpu() matters: all_e/nat_e above are already on CPU, so a mask derived
+            # from a still-on-device ei cannot index them (fails on MPS/CUDA).
+            ei      = batch["edge_index"][i].cpu()
             valid_e = (ei >= 0).all(dim=0)
             ei_v    = ei[:, valid_e]
             all_e   = all_e[valid_e]

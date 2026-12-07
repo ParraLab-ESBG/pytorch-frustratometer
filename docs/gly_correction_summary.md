@@ -33,6 +33,43 @@ Baseline metric = plain CA stats (no correction): ~5–7× worse error than non-
 
 ---
 
+## Scope: this document covers G→X only, never G→G
+
+Everything below — both error tiers, every dead end, and the `rho_vcb=0` root-cause section —
+measures the **19 non-GLY mutants** at a native glycine against FrustratometeR's per-mutant runs.
+The identity row (G→G) is deliberately outside that analysis, because a mutation to the wild-type
+residue is not a mutation at all: no Cβ is added, the mutant structure *is* the native structure,
+and the correct value is simply the residue's `singleresidue` frustration index.
+
+That distinction was not stated here before, and it has caused a real misreading. In
+ParraLab-ESBG/pytorch-frustratometer#2 an external reader compared their G→G discrepancy against
+the "Tier 1, fully exposed, max error ~1.0–1.2" finding below, found the magnitudes similar, and
+concluded that the exposure framing was wrong. The magnitudes were a coincidence: they were
+measuring the identity row and this document is not.
+
+**The G→G discrepancy was a separate defect, in the output writers rather than the model.**
+`_compute_gly_mutant_fi` returns a vCB-geometry value for all 20 slots and its docstring asks
+callers to substitute the native FI at the G→G slot; neither writer did, so the identity row was
+reported in vCB geometry. Two further facts worth keeping straight from the tiers below:
+
+- It did **not** track burial. Across the 11 native glycines of 1l63 the G→G gap correlated with
+  `DensityRes` at Pearson −0.326 (Spearman −0.038): the most buried glycine had the *smallest*
+  gap (Res 28, density 3.238, gap 0.055) and the largest gap was at a nearly exposed one
+  (Res 30, density 0.069, gap 0.569). Five glycines with *identical* `rho_native` and `rho_vcb`
+  still shifted by up to 0.303, so the driver was the vCB displacement in the water term
+  (~1.5 Å off CA, changing every pair distance), not the burial regime the tiers describe.
+- It was **not glycine-specific**. X→X was wrong for every residue type, by up to 0.049 on 1l63
+  (19 of 162 positions above 0.01), because the scan standardises its columns against
+  `stats_native` while the `singleresidue` file uses the plain decoy statistics. The fix is the
+  general rule — the identity column is the native FI for every residue — so glycine is no longer
+  a special case here.
+
+Fixed in `frustratometer.py` in both the text and h5native writers; covered by
+`tests/test_dmfs_identity_row.py`, which fails on the unpatched code. None of this changes any
+conclusion below, which stand as measurements of the G→X path.
+
+---
+
 ## Case 1: Native GLY → non-GLY decoy
 
 ### What FrustratometeR does

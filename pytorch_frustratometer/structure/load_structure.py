@@ -172,6 +172,7 @@ def load_structure(
         atom_positions_raw[None, ...],
         aatype_int[None, ...],
         edge_mask[None, ...],
+        min_seq_distance=int(cfg.min_seq_distance),
         max_distance=cfg.tert_frust_cutoff,
         chain_index=chain_index if multichain else None,
         gly_hbeta=getattr(cfg, 'gly_hbeta', False),

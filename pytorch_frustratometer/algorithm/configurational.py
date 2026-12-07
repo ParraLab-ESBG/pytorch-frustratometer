@@ -37,8 +37,8 @@ def sample_configurational_decoys(
     seq_lens = valid_mask.sum(dim=1).long()
 
     if use_c_rand:
-        import ctypes
-        libc = ctypes.CDLL("libc.so.6")
+        from ..utils.utils import load_libc
+        libc = load_libc()
         libc.srand(1)
         dist_cpu = distance_matrix.cpu()
         rho_cpu  = residue_density.cpu()
@@ -182,6 +182,42 @@ class ConfigurationalMixin:
             return total_energy, stats
         return stats
 
+    def resolve_decoy_distribution(self):
+        """Decoy-distribution string, folding in the deprecated exclude-native flag."""
+        d = getattr(self.coefficients, 'tert_frust_decoy_distribution', 'sequence')
+        if getattr(self.coefficients, 'tert_frust_exclude_native', False) and d == 'sequence':
+            d = 'sequence_exclude_native'
+        return d
+
+    def draw_configurational_decoys(self, batch):
+        """Sample configurational decoys, honouring every relevant coefficient.
+
+        The single place configurational decoys are drawn. AWSEM.compute_decoy_ixns
+        used to inline its own copy of this that passed no decoy_distribution and
+        never consulted gly_pair_correction, so which coefficients took effect
+        depended on whether a model reached the sampler via forward() or via
+        compute_tert_frust() -- and the two consumed the RNG differently, so the
+        same seed produced different decoys.
+
+        Returns (decoy_distances, decoy_density, decoy_aa).
+        """
+        cutoff = self.coefficients.tert_frust_cutoff
+        if getattr(self.coefficients, 'gly_pair_correction', False):
+            gly_dists, nongly_dists = self._build_gly_distance_pools(batch, cutoff)
+            return self._sample_configurational_decoys_gly_corrected(
+                batch, self.n_decoys, cutoff, gly_dists, nongly_dists,
+                decoy_distribution=self.resolve_decoy_distribution())
+        return sample_configurational_decoys(
+            distance_matrix=batch["distance"],
+            residue_density=batch["residue_density"],
+            aa_type=batch["aa_type"],
+            seq_mask=batch["seq_mask"],
+            n_decoys=self.n_decoys,
+            cutoff=cutoff,
+            use_c_rand=self.use_c_rand,
+            decoy_distribution=self.resolve_decoy_distribution(),
+        )
+
     def compute_configurational_ixn(
         self,
         batch,
@@ -197,6 +233,112 @@ class ConfigurationalMixin:
             return_decoy_energies=return_decoy_energies,
             return_stats=return_stats,
         )
+
+    @torch.no_grad()
+    def compute_configurational_dmfs(self, batch, conf_stats: torch.Tensor) -> dict:
+        """Scan all 20×20 AA substitutions at native geometry using the configurational energy.
+
+        For each contact edge (i,j) and each of the 400 AA combinations, computes the
+        contact energy using _compute_energy (no background contacts) at native geometry.
+        Uses the global configurational decoy stats (conf_stats [B,2]) for FI context.
+
+        Returns dict:
+            all_energies : [B, E, 400]  mutant energies (configurational)
+            all_aas      : [2, 400]     AA index pairs
+            native_energy: [B, E]       configurational native energy
+            decoy_mean   : [B]
+            decoy_std    : [B]
+        """
+        B, _, E = batch["edge_index"].shape
+        device  = batch["edge_index"].device
+
+        aa_src, aa_dst   = self._gather_node(batch["aa_type"],        batch["edge_index"])  # [B,E]
+        rho_src, rho_dst = self._gather_node(batch["residue_density"], batch["edge_index"])  # [B,E]
+        edge_dist        = self._gather_edge_distances(batch["distance"], batch["edge_index"])  # [B,E]
+
+        native_density = torch.stack([rho_src, rho_dst], dim=0)  # [2,B,E]
+
+        # native energy via configurational path
+        native_elec = self.calculate_electrostatics(aa_src, aa_dst, edge_dist)
+        native_energy = self._compute_energy(
+            batch,
+            torch.stack([aa_src, aa_dst], dim=0),
+            edge_dist, native_density, native_elec,
+            return_decoy_energies=True, return_stats=False,
+        )  # [B, E]
+
+        n_aa = 20
+        combos = [(a1, a2) for a1 in range(n_aa) for a2 in range(n_aa)]  # 400
+        all_energies = torch.zeros(B, E, len(combos), dtype=self.dtype, device=device)
+        all_aas      = torch.tensor(combos, dtype=torch.long, device=device).T  # [2, 400]
+
+        # GLY CB/CA correction. The interaction centre depends on the MUTANT AA type,
+        # mirroring what FrustratometeR's mutate_res(Method="threading") does: it deletes
+        # CB when renaming a residue to GLY, so AWSEM falls back to CA.
+        #   native≠GLY → GLY mutant     : CA replaces CB
+        #   native=GLY → non-GLY mutant : ideal vCB replaces CA
+        # a1/a2 are scalars here (the whole edge tensor is filled with one AA), so the
+        # reference point is picked per endpoint and every combination is exact — unlike
+        # the mutational decoy path, which selects among precomputed norms and cannot
+        # express the mixed native-GLY/mutant-GLY cases.
+        GLY_IDX = 5
+        use_gly = getattr(self.coefficients, "gly_pair_correction", False)
+        if use_gly:
+            from ..structure.geometry import compute_ideal_vcb, get_CB_coords
+
+            src   = batch["edge_index"][:, 0, :].clamp(min=0)  # [B,E]
+            dst   = batch["edge_index"][:, 1, :].clamp(min=0)  # [B,E]
+            b_idx = torch.arange(B, device=device)[:, None].expand(B, E)
+
+            atom_pos = batch["atom_positions"]
+            CA  = atom_pos[:, :, 1].to(self.dtype)                                    # [B,L,3]
+            vCB = compute_ideal_vcb(batch, dtype=self.dtype)                          # [B,L,3]
+            nat = get_CB_coords(atom_pos[:, :, :5], batch["aa_type"]).to(self.dtype)  # [B,L,3]
+
+            gly_s = (aa_src == GLY_IDX)                  # [B,E]
+            gly_d = (aa_dst == GLY_IDX)
+            gly_any = (gly_s | gly_d)
+
+            ca_s = CA[b_idx, src]                                     # [B,E,3]
+            ca_d = CA[b_idx, dst]
+            # reference point for a non-GLY mutant: vCB where the native is GLY (no CB
+            # exists to reuse), otherwise the native CB.
+            nong_s = torch.where(gly_s.unsqueeze(-1), vCB[b_idx, src], nat[b_idx, src])
+            nong_d = torch.where(gly_d.unsqueeze(-1), vCB[b_idx, dst], nat[b_idx, dst])
+
+            # Four distance variants, indexed by (mutant src is GLY, mutant dst is GLY).
+            # Where neither native endpoint is GLY the non-GLY/non-GLY variant is just the
+            # cached batch distance; reuse it verbatim so untouched combos stay bit-exact.
+            dist_nn = torch.where(gly_any, (nong_s - nong_d).norm(dim=-1), edge_dist)
+            gly_dist = {
+                (False, False): dist_nn,
+                (True,  False): (ca_s   - nong_d).norm(dim=-1),
+                (False, True):  (nong_s - ca_d  ).norm(dim=-1),
+                (True,  True):  (ca_s   - ca_d  ).norm(dim=-1),
+            }
+
+        for d, (a1, a2) in enumerate(combos):
+            mut_src = torch.full_like(aa_src, a1)
+            mut_dst = torch.full_like(aa_dst, a2)
+            if use_gly:
+                mut_dist = gly_dist[(a1 == GLY_IDX, a2 == GLY_IDX)]
+            else:
+                mut_dist = edge_dist
+            mut_elec = self.calculate_electrostatics(mut_src, mut_dst, mut_dist)
+            all_energies[:, :, d] = self._compute_energy(
+                batch,
+                torch.stack([mut_src, mut_dst], dim=0),
+                mut_dist, native_density, mut_elec,
+                return_decoy_energies=True, return_stats=False,
+            )
+
+        return {
+            "all_energies":  all_energies,          # [B, E, 400]
+            "all_aas":       all_aas,                # [2, 400]
+            "native_energy": native_energy,          # [B, E]
+            "decoy_mean":    conf_stats[:, 0],       # [B]
+            "decoy_std":     conf_stats[:, 1],       # [B]
+        }
 
     def forward(self, batch):
         B = batch["aa_type"].shape[0]
@@ -245,7 +387,8 @@ class ConfigurationalMixin:
         return gly_dists, nongly_dists
 
     def _sample_configurational_decoys_gly_corrected(
-        self, batch, n_decoys, cutoff, gly_dists, nongly_dists
+        self, batch, n_decoys, cutoff, gly_dists, nongly_dists,
+        decoy_distribution: str = "sequence",
     ):
         """
         Sample configurational decoys with GLY-stratified distance sampling.
@@ -279,9 +422,21 @@ class ConfigurationalMixin:
             slot = (u * n_valid).long().clamp(max=n_valid - 1)
             return vi_table.gather(1, slot)
 
-        # Step 1: sample AA types first
-        dec_aa1 = aa_type[b_idx, _rand_res()]   # [B, n_decoys]
-        dec_aa2 = aa_type[b_idx, _rand_res()]
+        # Step 1: sample AA types first, honouring the configured distribution.
+        # "*_exclude_native" needs no work here: the plain sampler treats it the
+        # same as "sequence" and the exclusion is applied downstream in
+        # _compute_energy via native_edge_aa.
+        if decoy_distribution.startswith("pseudocount"):
+            from .decoy_statistics import decoy_aa_frequencies
+            aa_probs = decoy_aa_frequencies(aa_type, batch["seq_mask"],
+                                            "pseudocount", torch.float32)
+            dec_aa1 = torch.stack([torch.multinomial(aa_probs[b], n_decoys, replacement=True)
+                                   for b in range(B)], dim=0)
+            dec_aa2 = torch.stack([torch.multinomial(aa_probs[b], n_decoys, replacement=True)
+                                   for b in range(B)], dim=0)
+        else:
+            dec_aa1 = aa_type[b_idx, _rand_res()]   # [B, n_decoys]
+            dec_aa2 = aa_type[b_idx, _rand_res()]
 
         # Step 2: sample distance from the correct pool per decoy
         decoy_distances = torch.zeros(B, n_decoys, device=device, dtype=dt)
@@ -328,31 +483,9 @@ class ConfigurationalMixin:
                 batch, aa_type_pair, edge_dist, density_pair, elec,
                 return_decoy_energies=True, return_stats=False)
 
-            # Decoy energy — use GLY-stratified sampler when flag is set
-            cutoff = self.coefficients.tert_frust_cutoff
-            if getattr(self.coefficients, 'gly_pair_correction', False):
-                gly_dists, nongly_dists = self._build_gly_distance_pools(batch, cutoff)
-                decoy_dist, decoy_dens, decoy_aa = \
-                    self._sample_configurational_decoys_gly_corrected(
-                        batch, self.n_decoys, cutoff, gly_dists, nongly_dists)
-            else:
-                _decoy_dist_str = getattr(self.coefficients, 'tert_frust_decoy_distribution', 'sequence')
-                if getattr(self.coefficients, 'tert_frust_exclude_native', False) and _decoy_dist_str == 'sequence':
-                    _decoy_dist_str = 'sequence_exclude_native'
-                decoy_dist, decoy_dens, decoy_aa = sample_configurational_decoys(
-                    distance_matrix=batch["distance"],
-                    residue_density=batch["residue_density"],
-                    aa_type=batch["aa_type"],
-                    seq_mask=batch["seq_mask"],
-                    n_decoys=self.n_decoys,
-                    cutoff=cutoff,
-                    use_c_rand=self.use_c_rand,
-                    decoy_distribution=_decoy_dist_str,
-                )
+            decoy_dist, decoy_dens, decoy_aa = self.draw_configurational_decoys(batch)
             decoy_elec  = self.calculate_electrostatics(decoy_aa[0], decoy_aa[1], decoy_dist)
-            _decoy_dist_str = getattr(self.coefficients, 'tert_frust_decoy_distribution', 'sequence')
-            if getattr(self.coefficients, 'tert_frust_exclude_native', False) and _decoy_dist_str == 'sequence':
-                _decoy_dist_str = 'sequence_exclude_native'
+            _decoy_dist_str = self.resolve_decoy_distribution()
             native_edge_aa_excl = None
             if _decoy_dist_str.endswith('_exclude_native'):
                 native_edge_aa_excl = (aa_src, aa_dst)  # [B, E] each

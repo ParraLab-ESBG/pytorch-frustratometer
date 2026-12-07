@@ -5,7 +5,6 @@ Four concrete formats are supported:
     parquet   — per-mode Parquet files; default, best for downstream analysis
     hdf5      — per-mode HDF5 files via pandas/PyTables (requires ``pip install tables``)
     h5native  — native h5py; one file per shard, one group per protein, N-D arrays at true shape
-    pt.zst    — batched PyTorch tensors compressed with zstd (FrustrAI-Fold format)
 
 Factory::
 
@@ -31,7 +30,7 @@ Shard filenames
 shard_{mode}_{bucket}[_rank{r}]_{idx:04d}.{ext}
   mode   = singleresidue | mutational | configurational
   bucket = normal | large
-  ext    = parquet | h5 | pt.zst
+  ext    = parquet | h5
 """
 
 from __future__ import annotations
@@ -41,13 +40,52 @@ import json
 import threading
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 import numpy as np
 
 _PAIRWISE_MODES = ("mutational", "configurational")
 _MODES = ("singleresidue",) + _PAIRWISE_MODES
-_ALL_MODES = _MODES + ("singleresidue_mutations", "structure", "repair")
+_DMFS_MODES = ("mutational_dmfs", "configurational_dmfs")
+_ALL_MODES = _MODES + ("singleresidue_mutations",) + _DMFS_MODES + ("structure", "repair")
+
+# Decimal digits retained for each table's float columns, shared by every shard
+# format so the three writers cannot drift apart. A mode absent here is stored
+# losslessly.
+#
+# The DMFS mutation-scan tables are ~99% of the bytes written, and they are
+# float32 — on which general-purpose codecs achieve almost nothing, because the
+# entropy sits in mantissa bits no dictionary coder can model. Measured on a
+# real shard, lzf stored FrstIndex in 1570 kB from a 1565 kB array, i.e. very
+# slightly LARGER than raw; gzip alone reaches only 1.13x. What actually shrinks
+# this data is reducing precision to what the numbers mean, then compressing.
+#
+# Digits per mode are chosen against each mode's own reproducibility:
+#   * configurational is sampled, so repeat runs with different seeds already
+#     disagree by ~0.008 (worst case ~0.027) at the 100k-decoy default. 3
+#     digits puts quantization ~30x below that noise floor — the discarded
+#     digits do not survive recomputing the value anyway.
+#   * mutational is enumerated and therefore exactly reproducible, so nothing
+#     masks an error introduced here; it gets 4 digits. That is still an order
+#     below the 3 decimals that both references express (FrustratometeR's
+#     FrustrationData files and the LAMMPS .dat), so no parity test against
+#     either can resolve the difference.
+#
+# Max error 1e-3 configurational / 1e-4 mutational, flipping 0.0122% / 0.0013%
+# of FrstState labels — all of them values sitting within one quantum of the
+# 0.78 / -1.0 class cutoffs, i.e. already boundary coin-flips.
+#
+# The singleresidue mutation scan is deliberately absent, so it stays lossless
+# in every format: it is ~1% of the bytes written (19 kB of a 1620 kB parquet
+# set; 0.6% of an h5native shard), so quantizing it saves nothing measurable
+# while giving up bit-exactness on an exhaustive, deterministic calculation. It
+# is also the table carrying the clash sentinels — |MutantEnergy| reaching 3.7e7
+# where the median is ~1.0 — on which HDF5's scale-offset filter behaves
+# erratically, silently declining to filter some datasets and degrading others.
+_SCALEOFFSET_DIGITS = {
+    "mutational_dmfs":      4,
+    "configurational_dmfs": 3,
+}
 
 _BACKBONE_ATOMS = ("N", "CA", "C", "CB", "O")  # indices 0–4 of atom_positions per residue_constants.atom_types
 
@@ -63,6 +101,20 @@ def _arr(features: dict, key: str):
         return v.cpu().numpy()
     except AttributeError:
         return np.asarray(v)
+
+
+def amino_acid_letters(values):
+    """Normalize alphabetical amino-acid indices or letters to one-letter codes."""
+    alphabet = "ACDEFGHIKLMNPQRSTVWY"
+    result = []
+    for value in values:
+        if isinstance(value, (str, np.str_)) and value in (*alphabet, "X"):
+            result.append(value)
+        elif isinstance(value, (int, np.integer)) and -1 <= value <= 20:
+            result.append(alphabet[value] if 0 <= value < 20 else "X")
+        else:
+            raise ValueError(f"Invalid amino-acid value: {value!r}")
+    return np.asarray(result, dtype=str)
 
 
 def _features_to_rows(
@@ -155,6 +207,52 @@ def _features_to_rows(
             "FrstState":    _pw(f"{mode}_FrstState",   np.int8,    -1),
         })
 
+    # ── DMFS mutation scan (mutational / configurational) — E*400 rows ────────
+    for dmfs_mode in ("mutational", "configurational"):
+        mut_e = _arr(features, f"{dmfs_mode}_dmfs_MutantEnergy")  # [E, 400]
+        if mut_e is None:
+            continue
+        E, n_combos = mut_e.shape
+        nat_e   = _arr(features, f"{dmfs_mode}_dmfs_NativeEnergy")  # [E]
+        all_aas = _arr(features, f"{dmfs_mode}_dmfs_all_aas")       # [2, 400]
+
+        fi    = _arr(features, f"{dmfs_mode}_dmfs_FrstIndex")   # [E, 400] or None
+        fstate= _arr(features, f"{dmfs_mode}_dmfs_FrstState")   # [E, 400] or None
+
+        row: dict = {
+            "entry":        np.repeat(entry, E * n_combos),
+            "NativeEnergy": np.repeat(nat_e.astype(np.float32), n_combos) if nat_e is not None
+                            else np.full(E * n_combos, np.nan, np.float32),
+            "MutantEnergy": mut_e.astype(np.float32).ravel(),
+        }
+        if fi is not None:
+            row["FrstIndex"] = fi.astype(np.float32).ravel()
+        if fstate is not None:
+            row["FrstState"] = fstate.astype(np.int8).ravel()
+        if all_aas is not None:
+            row["AA1_mutant"] = np.tile(all_aas[0].astype(np.int8), E)
+            row["AA2_mutant"] = np.tile(all_aas[1].astype(np.int8), E)
+
+        # pairwise contact residue labels — repeat each E entry n_combos times
+        for suffix in ("Res1", "Res2", "AA1", "AA2", "ChainRes1", "ChainRes2"):
+            base_key = f"{dmfs_mode}_{suffix}"
+            v = _arr(features, base_key) if suffix not in ("ChainRes1", "ChainRes2") \
+                else features.get(base_key)
+            if v is None:
+                continue
+            row[suffix] = np.repeat(np.asarray(v), n_combos)
+
+        if dmfs_mode == "configurational":
+            dm = features.get("configurational_dmfs_DecoyMean")
+            ds = features.get("configurational_dmfs_DecoyStd")
+            if dm is not None:
+                row["DecoyMean"] = float(dm)
+            if ds is not None:
+                row["DecoyStd"] = float(ds)
+
+        import pandas as pd
+        dfs[f"{dmfs_mode}_dmfs"] = pd.DataFrame(row)
+
     # ── repair log ────────────────────────────────────────────────────────────
     repair_log = features.get("repair_log")
     repair_map = features.get("repair_map")
@@ -200,6 +298,10 @@ def _features_to_rows(
                 row["z_SC"] = sc[:, 2].astype(np.float32)
             dfs["structure"] = pd.DataFrame(row)
 
+    for table in dfs.values():
+        for column in ("AA", "AA1", "AA2", "AA_native", "AA_mutant"):
+            if column in table:
+                table[column] = amino_acid_letters(table[column])
     return dfs
 
 
@@ -324,12 +426,30 @@ class TabularShardWriter(BaseShardWriter):
         suffix = f"_rank{self.rank}" if self.world_size > 1 else ""
         return self.output_dir / f"shard_{mode}_{bucket}{suffix}_{idx:04d}{self._ext}"
 
+    def _round_floats(self, df: "pd.DataFrame", mode: str) -> "pd.DataFrame":
+        """Reduce this mode's float columns to their retained precision.
+
+        Neither tabular format has a scale-offset filter, so unlike h5native
+        the quantization has to happen in the values themselves. It also buys
+        less here — the floats keep their 32-bit width either way, and the gain
+        comes only from the codec seeing repeated low-order bytes (parquet
+        1.65x → 1.69x). Matching h5native's 2.2x would mean storing scaled
+        integers, i.e. changing the schema.
+        """
+        digits = _SCALEOFFSET_DIGITS.get(mode)
+        if digits is None:
+            return df
+        cols = [c for c in df.columns if df[c].dtype.kind == "f"]
+        if cols:
+            df[cols] = df[cols].round(digits)
+        return df
+
     def _flush(self, buf: list, mode: str, bucket: str, idx: int) -> None:
         import pandas as pd
         df   = pd.concat(buf, ignore_index=True)
         path = self._shard_path(mode, bucket, idx)
         n    = df["entry"].nunique()
-        self._write_shard(df, path, mode)
+        self._write_shard(self._round_floats(df, mode), path, mode)
         tag = self._ext.lstrip(".")
         print(f"[Shards/{tag}] wrote {path.name}  "
               f"({n} proteins, {len(df):,} rows)", flush=True)
@@ -361,7 +481,31 @@ class ParquetShardWriter(TabularShardWriter):
             table = table.replace_schema_metadata(
                 {**existing, b"coefficients": json.dumps(self._coefficients.to_dict()).encode()}
             )
-        pq.write_table(table, path, compression=self.compression)
+
+        # Parquet dictionary-encodes every column by default, which is
+        # pathological for high-cardinality floats: the dictionary grows to
+        # nearly the size of the data and the indices are then stored on top of
+        # it, so the DMFS tables came out LARGER than their raw float32 input
+        # (7581 kB written from 5338 kB of values). Keep dictionaries for the
+        # low-cardinality string columns, where they pay for themselves, and
+        # give the float columns BYTE_STREAM_SPLIT — parquet's analogue of
+        # HDF5's shuffle, which groups each float's bytes by position so zstd
+        # sees runs of near-identical exponents. 1.65x over the old default,
+        # losslessly.
+        floats = [n for n, t in zip(table.schema.names, table.schema.types)
+                  if pa.types.is_floating(t)]
+        strs   = [n for n, t in zip(table.schema.names, table.schema.types)
+                  if pa.types.is_string(t) or pa.types.is_large_string(t)]
+        kw = dict(compression=self.compression, use_dictionary=strs or False)
+        if floats:
+            kw["column_encoding"] = {n: "BYTE_STREAM_SPLIT" for n in floats}
+        try:
+            pq.write_table(table, path, **kw)
+        except (TypeError, ValueError, pa.ArrowNotImplementedError):
+            # Older pyarrow without column_encoding, or a type it refuses to
+            # byte-split: the dictionary fix alone is still most of the win.
+            pq.write_table(table, path, compression=self.compression,
+                           use_dictionary=strs or False)
 
 
 # ── hdf5 ──────────────────────────────────────────────────────────────────────
@@ -397,6 +541,17 @@ class HDF5ShardWriter(TabularShardWriter):
 
 # ── native h5py writer ───────────────────────────────────────────────────────
 
+# h5native applies _SCALEOFFSET_DIGITS through HDF5's scale-offset filter,
+# which rounds to the given decimals and repacks to minimum-width integers —
+# 2.2x overall on the CATH-expansion run (14 TB → 6.3 TB).
+#
+# Everything else — integers, strings, coordinates, and the non-DMFS tables —
+# is stored losslessly. shuffle byte-transposes before deflate, which both
+# compresses better than bare gzip (1.26x vs 1.13x) and runs faster, since
+# deflate has less work to do on the transposed stream.
+_H5_LOSSLESS = {"compression": "gzip", "compression_opts": 4, "shuffle": True}
+
+
 class NativeHDF5ShardWriter(BaseShardWriter):
     """Native h5py shard writer — one file per shard, one group per protein.
 
@@ -406,11 +561,23 @@ class NativeHDF5ShardWriter(BaseShardWriter):
     * ``singleresidue/*``      — [L] per field
     * ``mutational/*``         — [E] per field; ``edge_index`` is [2, E]
     * ``configurational/*``    — same as mutational
-    * ``mutation_scan/*``      — [L, 20] per field (no unrolling)
-    * ``structure/X``          — [L, 5, 3] backbone coords (N, CA, C, CB, O)
+    * ``singleresidue_dmfs/*`` — [L, 20] per field (no unrolling)
+    * ``structure/atom_positions`` — [L, 5, 3] backbone coords (N, CA, C, CB, O)
 
     All modes present for a given protein land in the same shard file under
-    ``/<entry>/``.  Coefficients are stored as a root JSON attribute.
+    ``/<entry>/``, where ``<entry>`` is the structure's IDENTIFIER (its file
+    stem, e.g. ``1g3iW02``) -- not the path it was read from. The originating
+    path is kept per group in the ``source`` attribute and shard-wide in the
+    ``source_paths`` dataset, so nothing is lost but the file no longer nests
+    every protein under a machine-specific directory chain. The root
+    ``entries`` dataset lists the group names, which is what readers index by.
+    Coefficients are stored as a root JSON attribute.
+
+    Datasets are filtered per group — see ``_SCALEOFFSET_DIGITS`` above:
+    the DMFS tables are scale-offset quantized (4 decimals for the enumerated
+    modes, 3 for sampled configurational) and everything else is stored
+    losslessly with gzip+shuffle. Pass ``compression="lzf"`` to disable the
+    policy and reproduce pre-policy shards byte-for-byte.
 
     Format name: ``"h5native"``
     """
@@ -428,18 +595,40 @@ class NativeHDF5ShardWriter(BaseShardWriter):
         coefficients=None,
         save_structure: bool = False,
         save_sidechain_centroid: bool = False,
-        compression: str = "lzf",
+        compression: str | None = None,
+        scaleoffset_digits: dict[str, int] | None = None,
+        extra_features_fn: "Callable[[str, dict], dict[str, dict] | None] | None" = None,
     ):
         self.output_dir               = Path(output_dir)
         self._coefficients            = coefficients
         self._save_structure          = save_structure
         self._save_sidechain_centroid = save_sidechain_centroid
+        # Generic per-protein extension point, deliberately tool-agnostic: PTF
+        # has no idea what this does or who defines it. Called once per protein
+        # as extra_features_fn(entry, features) -- entry is the same string key
+        # this protein's group gets, features is the SAME dict PTF just used to
+        # compute its own frustration labels (atom_positions included, when
+        # save_structure=True -- same in-memory coordinates, never a second PDB
+        # reload). Returns {group_name: {field_name: array}} or None/empty to add
+        # nothing; each returned group is written under this protein's own HDF5
+        # group using the writer's normal per-group filter policy. Resolved from
+        # a CLI-supplied dotted import path (run_cmd's --extra-features-module),
+        # never imported by PTF itself -- see FrustrAI-Fold's
+        # frustrai_fold/data/ptf_hooks.py for the first real consumer.
+        self._extra_features_fn       = extra_features_fn
         self.shard_size               = shard_size
         self.shard_size_large         = shard_size_large
         self.large_threshold          = large_threshold
         self.rank                     = rank
         self.world_size               = world_size
+        # compression=None selects the per-group policy above. Passing an
+        # explicit codec ("lzf", "gzip", …) forces it uniformly with no
+        # scale-offset, which is how shards written before this default
+        # existed were produced — keep it for reproducing them exactly.
         self._compression             = compression
+        self._scaleoffset_digits      = (_SCALEOFFSET_DIGITS
+                                         if scaleoffset_digits is None
+                                         else scaleoffset_digits)
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -517,31 +706,99 @@ class NativeHDF5ShardWriter(BaseShardWriter):
     def _flush(self, buf: list[tuple[str, dict]], bucket: str, idx: int) -> None:
         import h5py
         path = self._shard_path(bucket, idx)
-        c    = self._compression
 
         with h5py.File(path, "w") as hf:
             if self._coefficients is not None:
                 hf.attrs["coefficients"] = json.dumps(self._coefficients.to_dict())
 
-            entries = []
+            entries, sources, used = [], [], {}
             for entry, features in buf:
-                grp = hf.require_group(entry)
-                entries.append(entry)
-                self._write_protein(grp, features, c)
+                name = self._group_name(entry, used)
+                grp = hf.require_group(name)
+                # Provenance the group name no longer carries.
+                grp.attrs["source"] = str(entry)
+                entries.append(name)
+                sources.append(str(entry))
+                self._write_protein(grp, entry, features)
 
             dt = h5py.string_dtype()
+            # Readers resolve a protein by indexing hf[<entries[i]>] (see
+            # evo/shards.py's _read_h5native), so this index must hold the real
+            # group names, with the original paths kept beside it.
             hf.create_dataset("entries", data=np.array(entries, dtype=object), dtype=dt)
+            hf.create_dataset("source_paths", data=np.array(sources, dtype=object), dtype=dt)
 
         print(f"[Shards/h5native] wrote {path.name}  ({len(buf)} proteins)", flush=True)
         gc.collect()
 
-    def _ds(self, grp, name, data, compression):
-        """Create a compressed dataset; skip compression for tiny arrays."""
-        arr = np.asarray(data)
-        kw  = {"compression": compression} if arr.size > 16 else {}
-        grp.create_dataset(name, data=arr, **kw)
+    @staticmethod
+    def _group_name(entry: str, used: dict) -> str:
+        """Group name for one protein: its identifier, not its file path.
 
-    def _write_protein(self, grp, features: dict, c: str) -> None:
+        The entry PTF hands the writer is whatever identified the structure --
+        for a `run` over files that is batch["structure_file"], an ABSOLUTE
+        path. Using it verbatim as the HDF5 group name embedded the whole
+        filesystem path in the file, so a protein sat nine levels deep at
+        /gpfs/projects/.../dompdb_v4.4/1g3iW02.pdb and the file's top level was
+        the literal directory "gpfs". That is machine-specific, defeats a flat
+        listing of hf.keys(), and says nothing a reader wants: every reader
+        already reduces the key to its stem (evo/shards.py's entry_stem,
+        analysis/dynamic_clusters.py, FrustrAI-Fold's _entry_key) before using
+        it. So store the stem and keep the original path in the group's own
+        "source" attribute plus the shard's "source_paths" index.
+
+        Stems can collide where paths do not (the same domain under two
+        directories, two trajectories' frame 1). A collision would silently
+        merge two proteins into one group, so disambiguate with a numeric
+        suffix instead -- same convention dynamic_clusters.py already treats as
+        an error condition when it finds ambiguous stems.
+        """
+        from pathlib import Path as _Path
+
+        base = _Path(str(entry)).name
+        for suffix in (".gz", ".pdb", ".cif", ".ent", ".mmcif"):
+            base = base.removesuffix(suffix)
+        base = base.replace("/", "_") or "struct"
+
+        if base not in used:
+            used[base] = 1
+            return base
+        used[base] += 1
+        name = f"{base}__{used[base]}"
+        print(f"[Shards/h5native] entry name {base!r} already used in this shard "
+              f"({entry}); storing as {name!r}", flush=True)
+        return name
+
+    def _filter_kw(self, grp, arr) -> dict:
+        """HDF5 filter kwargs for one dataset, per the policy above.
+
+        Tiny arrays get no filters at all — below ~16 values a filter's own
+        chunk bookkeeping costs more than it saves.
+        """
+        if arr.size <= 16:
+            return {}
+        if self._compression is not None:
+            return {"compression": self._compression}   # explicit codec, uniform
+        kw     = dict(_H5_LOSSLESS)
+        digits = self._scaleoffset_digits.get(grp.name.rsplit("/", 1)[-1])
+        # Floats only: on integers scaleoffset means bit truncation rather than
+        # decimal rounding, which would quietly corrupt AA/Res/FrstState codes.
+        if digits is not None and np.issubdtype(arr.dtype, np.floating):
+            kw.pop("shuffle", None)        # superseded: scale-offset already packs
+            kw["scaleoffset"] = digits
+        return kw
+
+    def _ds(self, grp, name, data):
+        """Create a dataset with its group's filter policy applied."""
+        arr = np.asarray(data)
+        grp.create_dataset(name, data=arr, **self._filter_kw(grp, arr))
+
+    def _str_ds(self, grp, name, data):
+        """Same, for the fixed-width-string ChainRes columns."""
+        arr = np.asarray(data).astype("S")
+        grp.create_dataset(name, data=arr, **self._filter_kw(grp, arr))
+
+    def _write_protein(self, grp, entry: str, features: dict) -> None:
         ds = self._ds
 
         # ── singleresidue ──────────────────────────────────────────────────────
@@ -559,22 +816,30 @@ class NativeHDF5ShardWriter(BaseShardWriter):
             ):
                 v = _arr(features, key)
                 if v is not None:
-                    ds(sg, key, v.astype(dtype), c)
-            ds(sg, "FrstIndex", fi_sr.astype(np.float32), c)
+                    ds(sg, key, v.astype(dtype))
+            ds(sg, "FrstIndex", fi_sr.astype(np.float32))
             chain = _arr(features, "ChainRes")
             if chain is not None:
-                sg.create_dataset("ChainRes", data=chain.astype("S"), compression=c
-                                  if chain.size > 16 else None)
+                self._str_ds(sg, "ChainRes", chain)
 
         # ── mutation scan [L, 20] — stored at native shape ─────────────────────
         fi_scan = _arr(features, "ScanFrstIndex")
         if fi_scan is not None:
-            mg = grp.require_group("mutation_scan")
-            ds(mg, "ScanFrstIndex", fi_scan.astype(np.float32), c)
-            for key, dtype in (("ScanFrstState", np.int8), ("MutantEnergy", np.float32)):
+            mg = grp.require_group("singleresidue_dmfs")
+            ds(mg, "FrstIndex", fi_scan.astype(np.float32))
+            for key, dtype, name in (
+                ("ScanFrstState", np.int8,     "FrstState"),
+                ("MutantEnergy",  np.float32,  "MutantEnergy"),
+                ("NativeEnergy",  np.float32,  "NativeEnergy"),
+                ("Res",           np.int32,    "Res"),
+                ("AA",            np.int8,     "AA"),
+            ):
                 v = _arr(features, key)
                 if v is not None:
-                    ds(mg, key, v.astype(dtype), c)
+                    ds(mg, name, v.astype(dtype))
+            chain = _arr(features, "ChainRes")
+            if chain is not None:
+                self._str_ds(mg, "ChainRes", chain)
 
         # ── pairwise modes (mutational / configurational) ──────────────────────
         for mode in _PAIRWISE_MODES:
@@ -582,12 +847,12 @@ class NativeHDF5ShardWriter(BaseShardWriter):
             if fi_pw is None:
                 continue
             pg = grp.require_group(mode)
-            ds(pg, "FrstIndex", fi_pw.astype(np.float32), c)
+            ds(pg, "FrstIndex", fi_pw.astype(np.float32))
             r1 = _arr(features, f"{mode}_Res1")
             r2 = _arr(features, f"{mode}_Res2")
             if r1 is not None and r2 is not None:
                 ds(pg, "edge_index",
-                   np.stack([r1.astype(np.int32), r2.astype(np.int32)]), c)
+                   np.stack([r1.astype(np.int32), r2.astype(np.int32)]))
             for key, dtype in (
                 (f"{mode}_AA1",          np.int8),
                 (f"{mode}_AA2",          np.int8),
@@ -602,12 +867,55 @@ class NativeHDF5ShardWriter(BaseShardWriter):
                 v = _arr(features, key)
                 if v is not None:
                     short = key[len(mode) + 1:]  # strip "mode_" prefix
-                    ds(pg, short, v.astype(dtype), c)
+                    ds(pg, short, v.astype(dtype))
             for side in ("1", "2"):
                 chain = _arr(features, f"{mode}_ChainRes{side}")
                 if chain is not None:
-                    pg.create_dataset(f"ChainRes{side}", data=chain.astype("S"),
-                                      compression=c if chain.size > 16 else None)
+                    self._str_ds(pg, f"ChainRes{side}", chain)
+
+        # ── DMFS mutation scan [E, 400] ────────────────────────────────────────
+        for dmfs_mode in ("mutational", "configurational"):
+            mut_e = _arr(features, f"{dmfs_mode}_dmfs_MutantEnergy")
+            if mut_e is None:
+                continue
+            dg = grp.require_group(f"{dmfs_mode}_dmfs")
+            ds(dg, "MutantEnergy", mut_e.astype(np.float32))
+            nat_e = _arr(features, f"{dmfs_mode}_dmfs_NativeEnergy")
+            if nat_e is not None:
+                ds(dg, "NativeEnergy", nat_e.astype(np.float32))
+            all_aas = _arr(features, f"{dmfs_mode}_dmfs_all_aas")
+            if all_aas is not None:
+                ds(dg, "all_aas", all_aas.astype(np.int8))
+            for key, dtype in (
+                (f"{dmfs_mode}_dmfs_FrstIndex", np.float32),
+                (f"{dmfs_mode}_dmfs_FrstState", np.int8),
+            ):
+                v = _arr(features, key)
+                if v is not None:
+                    short = key[len(dmfs_mode) + 6:]  # strip "{mode}_dmfs_"
+                    ds(dg, short, v.astype(dtype))
+            # contact residue metadata (same edge set as pairwise mode)
+            for key, dtype in (
+                (f"{dmfs_mode}_Res1", np.int32),
+                (f"{dmfs_mode}_Res2", np.int32),
+                (f"{dmfs_mode}_AA1",  np.int8),
+                (f"{dmfs_mode}_AA2",  np.int8),
+            ):
+                v = _arr(features, key)
+                if v is not None:
+                    short = key[len(dmfs_mode) + 1:]  # e.g. "Res1"
+                    ds(dg, short, v.astype(dtype))
+            for side in ("1", "2"):
+                chain = features.get(f"{dmfs_mode}_ChainRes{side}")
+                if chain is not None:
+                    self._str_ds(dg, f"ChainRes{side}", chain)
+            if dmfs_mode == "configurational":
+                dm = features.get("configurational_dmfs_DecoyMean")
+                dst_ = features.get("configurational_dmfs_DecoyStd")
+                if dm is not None:
+                    dg.attrs["DecoyMean"] = float(dm)
+                if dst_ is not None:
+                    dg.attrs["DecoyStd"] = float(dst_)
 
         # ── structure [L, 5, 3] ────────────────────────────────────────────────
         if self._save_structure:
@@ -623,85 +931,31 @@ class NativeHDF5ShardWriter(BaseShardWriter):
                         count = sc_mask.sum(axis=-1, keepdims=True).astype(np.float32) + 1e-8
                         sc = (ap * sc_mask[..., None]).sum(axis=-2).astype(np.float32) / count
                     X = np.concatenate([X, sc[:, None, :].astype(np.float32)], axis=1)
-                ds(sg, "X", X, c)
+                ds(sg, "atom_positions", X)
                 res = _arr(features, "Res")
                 if res is not None:
-                    ds(sg, "Res", res.astype(np.int32), c)
+                    ds(sg, "Res", res.astype(np.int32))
                 aa = _arr(features, "AA")
                 if aa is not None:
-                    ds(sg, "AA", aa.astype(np.int8), c)
+                    ds(sg, "AA", aa.astype(np.int8))
 
+        # ── generic extension groups (extra_features_fn) ────────────────────────
+        if self._extra_features_fn is not None:
+            extra = self._extra_features_fn(entry, features)
+            if extra:
+                for group_name, field_dict in extra.items():
+                    eg = grp.require_group(group_name)
+                    for field_name, arr in field_dict.items():
+                        ds(eg, field_name, arr)
 
-# ── pt.zst wrapper ────────────────────────────────────────────────────────────
-
-class PtZstShardWriter(BaseShardWriter):
-    """Thin wrapper around ShardWriter to satisfy the BaseShardWriter interface."""
-
-    def __init__(
-        self,
-        output_dir: str | Path,
-        shard_size: int = 200,
-        shard_size_large: int = 16,
-        large_threshold: int = 500,
-        rank: int = 0,
-        world_size: int = 1,
-        zstd_level: int = 3,
-        coefficients=None,
-        save_structure: bool = False,
-        save_sidechain_centroid: bool = False,
-    ):
-        from .shard_writer import ShardWriter
-        self._writer = ShardWriter(
-            output_dir=output_dir,
-            shard_size=shard_size,
-            shard_size_large=shard_size_large,
-            large_threshold=large_threshold,
-            rank=rank,
-            world_size=world_size,
-            zstd_level=zstd_level,
-        )
-        self._output_dir              = Path(output_dir)
-        self._coefficients            = coefficients
-        self._save_structure          = save_structure
-        self._save_sidechain_centroid = save_sidechain_centroid
-
-    def add(self, entry: str, features: dict, length: int) -> None:
-        ap = features.get("atom_positions")
-        if ap is not None:
-            # Rebuild features without atom_positions; add derived tensors if requested
-            features = {k: v for k, v in features.items() if k != "atom_positions"}
-            if self._save_structure:
-                features["backbone_positions"] = ap[:, :5, :]  # [L, 5, 3]
-            if self._save_sidechain_centroid:
-                sc = features.get("sidechain_centroid")
-                if sc is None:
-                    ap_np = ap.cpu().numpy() if hasattr(ap, "cpu") else np.asarray(ap)
-                    sc_mask = (ap_np != 0).all(axis=-1)        # [L, N_atoms]
-                    sc_mask[:, :4] = False                      # exclude N, CA, C, O
-                    count = sc_mask.sum(axis=-1, keepdims=True).astype(np.float32) + 1e-8
-                    import torch as _torch
-                    sc = _torch.from_numpy(
-                        (ap_np * sc_mask[..., None]).sum(axis=-2).astype(np.float32) / count
-                    )
-                features["sidechain_centroid"] = sc            # [L, 3]
-        self._writer.add(entry, features, length)
-
-    def record_failure(self) -> None:
-        self._writer.record_failure()
-
-    def finalize(self) -> None:
-        self._writer.finalize()
-        if self._coefficients is not None:
-            with open(self._output_dir / "coefficients.json", "w") as f:
-                json.dump(self._coefficients.to_dict(), f)
 
 
 # ── factory ───────────────────────────────────────────────────────────────────
 
-_FORMATS = ("parquet", "hdf5", "h5", "h5native", "pt.zst")
+_FORMATS = ("parquet", "hdf5", "h5", "h5native")
 
 def make_shard_writer(
-    fmt: Literal["parquet", "hdf5", "h5", "pt.zst"],
+    fmt: Literal["parquet", "hdf5", "h5", "h5native"],
     output_dir: str | Path,
     shard_size: int = 200,
     shard_size_large: int = 16,
@@ -711,6 +965,7 @@ def make_shard_writer(
     coefficients=None,
     save_structure: bool = False,
     save_sidechain_centroid: bool = False,
+    extra_features_fn: "Callable[[str, dict], dict[str, dict] | None] | None" = None,
     **fmt_kwargs,
 ) -> BaseShardWriter:
     """Return a shard writer for the requested format.
@@ -719,7 +974,7 @@ def make_shard_writer(
     ----------
     fmt:
         Output format: ``"parquet"`` (default), ``"hdf5"`` / ``"h5"``,
-        or ``"pt.zst"`` (legacy FrustrAI-Fold format).
+        or ``"h5native"``.
     output_dir:
         Directory where shard files will be written.
     shard_size:
@@ -734,18 +989,16 @@ def make_shard_writer(
         ``Coefficients`` instance. When provided, embedded natively in each
         shard file at write time — as parquet schema metadata (key
         ``"coefficients"``) for parquet, or as an HDF5 root attribute for
-        hdf5, or written to ``coefficients.json`` in the output directory for
-        pt.zst.
+        hdf5.
     save_structure:
         When True, backbone atom positions (N, CA, C, O, CB) are written
         alongside frustration data. For parquet/hdf5 a ``structure`` table is
-        added; for pt.zst ``backbone_positions`` (shape ``[L, 5, 3]``) is
-        stored as a tensor. ``features`` must contain ``"atom_positions"``
+        added. ``features`` must contain ``"atom_positions"``
         (shape ``[L, ≥5, 3]``) for this to have any effect.
     save_sidechain_centroid:
         When True (and ``save_structure=True``), the average position of
         non-backbone heavy atoms is stored as ``x_SC, y_SC, z_SC`` columns
-        (parquet/hdf5) or a ``sidechain_centroid`` tensor ``[L, 3]`` (pt.zst).
+        (parquet/hdf5).
         Computed from ``atom_positions`` when not pre-supplied in ``features``
         as ``"sidechain_centroid"``.
     **fmt_kwargs:
@@ -753,7 +1006,26 @@ def make_shard_writer(
         Parquet: ``compression`` (default ``"zstd"``).
         HDF5:    ``compression`` (default ``"zlib"``),
                  ``compression_opts`` (default ``4``) — passed to PyTables.
-        pt.zst:  ``zstd_level`` (default ``3``).
+        h5native: ``compression`` (default ``None`` — use the per-group filter
+                 policy; set a codec name to force it uniformly instead),
+                 ``scaleoffset_digits`` (default ``_SCALEOFFSET_DIGITS``) —
+                 group name → decimal digits kept for that group's floats.
+    extra_features_fn:
+        h5native only. A generic, tool-agnostic per-protein extension point --
+        PTF never inspects or imports whatever this points to. Called once per
+        protein as ``extra_features_fn(entry, features)`` (the same ``entry``
+        key and ``features`` dict PTF just used for its own labels -- includes
+        ``"atom_positions"`` when ``save_structure=True``, so a consumer never
+        needs a second structure reload). Returns
+        ``{group_name: {field_name: array}}`` (or ``None``/``{}`` for nothing
+        extra), each written under that protein's own HDF5 group via the
+        writer's normal per-group filter policy. In practice this is resolved
+        from a dotted import-path string at the CLI (``run_cmd``'s
+        ``--extra-features-module``), so PTF itself carries no dependency on
+        whatever the hook does -- see FrustrAI-Fold's own
+        ``frustrai_fold/data/ptf_hooks.py`` for the first real consumer, which
+        computes its model's node/edge features inline instead of a separate,
+        later re-read-and-recompute pass over every structure.
     """
     kw = dict(
         output_dir=output_dir,
@@ -767,12 +1039,15 @@ def make_shard_writer(
         save_sidechain_centroid=save_sidechain_centroid,
         **fmt_kwargs,
     )
+    if extra_features_fn is not None:
+        if fmt != "h5native":
+            raise ValueError(
+                f"extra_features_fn is only implemented for fmt='h5native', got fmt={fmt!r}")
+        kw["extra_features_fn"] = extra_features_fn
     if fmt == "parquet":
         return ParquetShardWriter(**kw)
     if fmt in ("hdf5", "h5"):
         return HDF5ShardWriter(**kw)
     if fmt == "h5native":
         return NativeHDF5ShardWriter(**kw)
-    if fmt == "pt.zst":
-        return PtZstShardWriter(**kw)
     raise ValueError(f"Unknown shard format {fmt!r}. Choose from {_FORMATS}.")

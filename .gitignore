@@ -61,9 +61,12 @@ wandb/
 *.lock
 *.pdb
 *.png
+!/docs/fig1_latest_28oct2026.png
+/docs-local/
 
 
 # Test fixtures
+!/tests/length_test/201_1A0F_A.pdb
 !tests/data/*.pdb
 !tests/data/frustratometeR/**/*.pdb_singleresidue
 !tests/data/frustratometeR/**/*.pdb_mutational

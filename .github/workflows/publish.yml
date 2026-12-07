@@ -11,6 +11,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+      - name: Check release tag against package version
+        run: |
+          version=$(uv version --short)
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Release tag $GITHUB_REF_NAME must match package version v$version"
+            exit 1
+          fi
       - run: uv build
       - uses: actions/upload-artifact@v4
         with:

@@ -16,7 +16,7 @@ logging.getLogger("lightning.pytorch.utilities.rank_zero").setLevel(logging.ERRO
 
 
 from pathlib import Path
-from typing import Optional, Union
+from typing import Iterator, Optional, Union
 
 import numpy as np
 import torch
@@ -163,16 +163,6 @@ class Frustratometer3(_FromPDBMixin, pl.LightningModule):
 
         self._dtype = dtype
         self.awsem = AWSEM(self.coefficients, dtype=dtype)
-
-    def transfer_batch_to_device(self, batch, device, dataloader_idx):
-        # MPS doesn't support float64 — downcast transparently so the model
-        # works on Apple Silicon without callers needing to know.
-        if device.type == "mps":
-            batch = {k: v.to(torch.float32)
-                     if isinstance(v, torch.Tensor) and v.dtype == torch.float64
-                     else v
-                     for k, v in batch.items()}
-        return super().transfer_batch_to_device(batch, device, dataloader_idx)
 
     def forward(self, batch):
         B = batch["aa_type"].shape[0]
@@ -864,13 +854,28 @@ class Frustratometer3(_FromPDBMixin, pl.LightningModule):
                 if gly_native_fi_all is not None:
                     gly_native_fi_masked = gly_native_fi_all[i, mask].cpu().float()
 
+                # X→X is not a mutation: the mutant structure is the native one, and
+                # MutantEnergy already equals NativeEnergy exactly on that row. Only the
+                # decoy standardisation differed -- the scan uses stats_native (which
+                # carries gly_water_corr globally) while the native FI uses the plain
+                # singleresidue stats -- so the identity row is the native FI for every
+                # residue. For GLY this is also what _compute_gly_mutant_fi's docstring
+                # asks callers to do: no CB is added to a glycine, so its vCB value in
+                # that slot does not describe the native state.
+                fi_sr_masked = None
+                if "singleresidue" in result:
+                    fi_sr_masked = result["singleresidue"][i, mask].cpu().float()
+
                 n_res = mut_e.shape[0]
                 rows = []
                 for r in range(n_res):
                     aa_nat = ID_TO_AA.get(int(aa[r]), "X")
                     is_nat_gly = (int(aa[r]) == GLY_IDX)
                     for d in range(20):
-                        if is_nat_gly and gly_native_fi_masked is not None:
+                        if d == int(aa[r]) and fi_sr_masked is not None:
+                            # X→X: mutant structure == native, so use the native FI
+                            fi = float(fi_sr_masked[r])
+                        elif is_nat_gly and gly_native_fi_masked is not None:
                             # Case 1: native GLY → any decoy — self-consistent vCB geometry
                             fi = float(gly_native_fi_masked[r, d])
                         elif (d == GLY_IDX and not is_nat_gly
@@ -948,47 +953,113 @@ class Frustratometer3(_FromPDBMixin, pl.LightningModule):
                        if chain_index is not None
                        else ["A"] * ei_v.shape[1])
 
-                E_valid = all_e.shape[0]
-                rows = []
-                for e in range(E_valid):
-                    aa1_nat = ID_TO_AA.get(int(aa_src[e]), "X")
-                    aa2_nat = ID_TO_AA.get(int(aa_dst[e]), "X")
-                    for d in range(400):
-                        rows.append({
-                            "Res1":         rl1[e],
-                            "Res2":         rl2[e],
-                            "ChainRes1":    ch1[e],
-                            "ChainRes2":    ch2[e],
-                            "AA1_native":   aa1_nat,
-                            "AA2_native":   aa2_nat,
-                            "AA1_mutant":   ID_TO_AA.get(int(all_aas[0, d]), "X"),
-                            "AA2_mutant":   ID_TO_AA.get(int(all_aas[1, d]), "X"),
-                            "NativeEnergy": float(nat_e_v[e]),
-                            "MutantEnergy": float(all_e[e, d]),
-                        })
-                pd.DataFrame(rows).to_csv(
-                    f"{frust_base}.{name}_mutational_mutations",
-                    sep=" ", index=False)
+                _AA_LIST = [ID_TO_AA.get(k, "X") for k in range(20)]
+                E_valid, n_combos = all_e.shape
+                ei_rep      = torch.arange(E_valid).repeat_interleave(n_combos)
+                aa_src_rep  = aa_src.repeat_interleave(n_combos)
+                aa_dst_rep  = aa_dst.repeat_interleave(n_combos)
+                aa1_mut_rep = all_aas[0].repeat(E_valid)
+                aa2_mut_rep = all_aas[1].repeat(E_valid)
+                ei_idx = ei_rep.tolist()
 
-            # --- Configurational pair mutations (global decoy samples) ---
+                pw_stats = result.get("_mutational_decoy_stats")
+                if pw_stats is not None:
+                    if pw_stats.dim() == 3:
+                        dstats = pw_stats[i].cpu().float()[valid_e]   # [E_valid, 2]
+                        decoy_e_mut = dstats[:, 0].unsqueeze(1)        # [E_valid, 1]
+                        decoy_s_mut = dstats[:, 1].unsqueeze(1).clamp(min=1e-8)
+                    else:
+                        decoy_e_mut = pw_stats[i, 0].cpu().float().unsqueeze(1)
+                        decoy_s_mut = pw_stats[i, 1].cpu().float().clamp(min=1e-8).unsqueeze(1)
+                    fi_mut = (decoy_e_mut - all_e) / decoy_s_mut      # [E_valid, 400]
+                    pw_thr = self.coefficients.frustration_thresholds[1].cpu()
+                    fs_mut = torch.searchsorted(pw_thr, fi_mut.reshape(-1)).reshape(fi_mut.shape).to(torch.int8)
+                    fi_flat  = fi_mut.reshape(-1).tolist()
+                    fs_flat  = fs_mut.reshape(-1).tolist()
+                else:
+                    fi_flat = fs_flat = None
+
+                df_mut = {
+                    "Res1":         [rl1[k] for k in ei_idx],
+                    "Res2":         [rl2[k] for k in ei_idx],
+                    "ChainRes1":    [ch1[k] for k in ei_idx],
+                    "ChainRes2":    [ch2[k] for k in ei_idx],
+                    "AA1_native":   [_AA_LIST[k] for k in aa_src_rep.tolist()],
+                    "AA2_native":   [_AA_LIST[k] for k in aa_dst_rep.tolist()],
+                    "AA1_mutant":   [_AA_LIST[k] for k in aa1_mut_rep.tolist()],
+                    "AA2_mutant":   [_AA_LIST[k] for k in aa2_mut_rep.tolist()],
+                    "NativeEnergy": nat_e_v.repeat_interleave(n_combos).tolist(),
+                    "MutantEnergy": all_e.reshape(-1).tolist(),
+                }
+                if fi_flat is not None:
+                    df_mut["FrstIndex"] = fi_flat
+                    df_mut["FrstState"] = fs_flat
+                pd.DataFrame(df_mut).to_csv(
+                    f"{frust_base}.{name}_mutational_mutations", sep=" ", index=False)
+
+            # --- Configurational pair mutations (per-contact per-mutation, same format as mutational) ---
             conf_data = result.get("_configurational_mutations")
             if conf_data is not None:
-                decoy_e   = conf_data["energies"][i].cpu().float()   # [n_decoys]
-                decoy_rt  = conf_data["res_type"][:, i, :].cpu()     # [2, n_decoys]
-                nat_e_conf = result["_configurational_native_energy"][i].cpu().float()  # [E]
-                conf_mean  = float(decoy_e.mean())
-                conf_std   = float(decoy_e.std())
-                rows = []
-                for d in range(decoy_e.shape[0]):
-                    rows.append({
-                        "DecoyAA1":    ID_TO_AA.get(int(decoy_rt[0, d]), "X"),
-                        "DecoyAA2":    ID_TO_AA.get(int(decoy_rt[1, d]), "X"),
-                        "DecoyEnergy": float(decoy_e[d]),
-                        "DecoyMean":   conf_mean,
-                        "DecoyStd":    conf_std,
-                    })
-                pd.DataFrame(rows).to_csv(
-                    f"{frust_base}.{name}_configurational_mutations",
+                all_e      = conf_data["all_energies"][i].cpu().float()   # [E, 400]
+                all_aas    = conf_data["all_aas"].cpu()                    # [2, 400]
+                nat_e_conf = conf_data["native_energy"][i].cpu().float()   # [E]
+                ei = batch["edge_index"][i].cpu()  # [2, E]
+                valid_e = (ei >= 0).all(dim=0)
+                ei_v    = ei[:, valid_e]
+                all_e   = all_e[valid_e]           # [E_valid, 400]
+                nat_e_v = nat_e_conf[valid_e]
+
+                res1 = (residue_index[i, ei_v[0]].cpu().numpy()
+                        if residue_index is not None else (ei_v[0] + 1).numpy())
+                res2 = (residue_index[i, ei_v[1]].cpu().numpy()
+                        if residue_index is not None else (ei_v[1] + 1).numpy())
+                _rl_i = batch.get("res_labels")
+                rl1 = ([_rl_i[i][j] for j in ei_v[0].tolist()] if _rl_i else [str(int(r)) for r in res1])
+                rl2 = ([_rl_i[i][j] for j in ei_v[1].tolist()] if _rl_i else [str(int(r)) for r in res2])
+                aa_src = batch["aa_type"][i, ei_v[0]].cpu()
+                aa_dst = batch["aa_type"][i, ei_v[1]].cpu()
+                ch1 = ([(_cid_map_i[int(c)] if _cid_map_i else PDB_CHAIN_IDS[int(c)])
+                        for c in chain_index[i, ei_v[0]].cpu().tolist()]
+                       if chain_index is not None else ["A"] * ei_v.shape[1])
+                ch2 = ([(_cid_map_i[int(c)] if _cid_map_i else PDB_CHAIN_IDS[int(c)])
+                        for c in chain_index[i, ei_v[1]].cpu().tolist()]
+                       if chain_index is not None else ["A"] * ei_v.shape[1])
+
+                _AA_LIST = [ID_TO_AA.get(k, "X") for k in range(20)]
+                E_valid, n_combos = all_e.shape
+                ei_rep      = torch.arange(E_valid).repeat_interleave(n_combos)
+                aa_src_rep  = aa_src.repeat_interleave(n_combos)
+                aa_dst_rep  = aa_dst.repeat_interleave(n_combos)
+                aa1_mut_rep = all_aas[0].repeat(E_valid)
+                aa2_mut_rep = all_aas[1].repeat(E_valid)
+                ei_idx = ei_rep.tolist()
+
+                # Global configurational decoy stats, exactly as fix_backbone.cpp does it:
+                # compute_decoy_ixns() builds the configurational decoy distribution ONCE
+                # (random rij from an in-contact pair, rho_i/rho_j from two independent random
+                # residues, types from two more) and compute_tert_frust() reuses that single
+                # decoy_ixn_stats pair for every contact. Mutating one residue changes the
+                # decoy composition by 1/L, so the mutant's stats are the native's.
+                conf_mean = conf_data["decoy_mean"][i].cpu().float()
+                conf_std  = conf_data["decoy_std"][i].cpu().float().clamp(min=1e-8)
+                fi_conf   = (conf_mean - all_e) / conf_std               # [E_valid, 400]
+                pw_thr  = self.coefficients.frustration_thresholds[1].cpu()
+                fs_conf = torch.searchsorted(pw_thr, fi_conf.reshape(-1)).reshape(fi_conf.shape).to(torch.int8)
+
+                pd.DataFrame({
+                    "Res1":         [rl1[k] for k in ei_idx],
+                    "Res2":         [rl2[k] for k in ei_idx],
+                    "ChainRes1":    [ch1[k] for k in ei_idx],
+                    "ChainRes2":    [ch2[k] for k in ei_idx],
+                    "AA1_native":   [_AA_LIST[k] for k in aa_src_rep.tolist()],
+                    "AA2_native":   [_AA_LIST[k] for k in aa_dst_rep.tolist()],
+                    "AA1_mutant":   [_AA_LIST[k] for k in aa1_mut_rep.tolist()],
+                    "AA2_mutant":   [_AA_LIST[k] for k in aa2_mut_rep.tolist()],
+                    "NativeEnergy": nat_e_v.repeat_interleave(n_combos).tolist(),
+                    "MutantEnergy": all_e.reshape(-1).tolist(),
+                    "FrstIndex":    fi_conf.reshape(-1).tolist(),
+                    "FrstState":    fs_conf.reshape(-1).tolist(),
+                }).to_csv(f"{frust_base}.{name}_configurational_mutations",
                     sep=" ", index=False)
 
     def _draw_figures(self, result, frust_bases, structure_files):
@@ -1218,8 +1289,12 @@ class Frustratometer3(_FromPDBMixin, pl.LightningModule):
                 if self.verbose:
                     print(f"\r  wrote {mvsj_path}", end="", flush=True)
 
-    def _write_shards(self, batch, result):
-        """Extract per-protein tensors from batch/result and send to shard writer."""
+    def iter_shard_features(self, batch: dict, result: dict) -> Iterator[tuple[str, dict, int]]:
+        """Yield (entry, features, length) records without writing or swallowing errors.
+
+        Extraction and mutation-scan calculations retain the source tensor dtype.
+        The tabular writer serializes scientific columns as float32.
+        """
         from .data.io import _compute_welltypes
 
         sf_raw = batch.get("structure_file", None)
@@ -1255,7 +1330,13 @@ class Frustratometer3(_FromPDBMixin, pl.LightningModule):
 
             pos = batch.get("atom_positions")
             if pos is not None:
-                features["X"] = pos[i, mask].cpu()       # [L, n_atoms, 3]
+                # Key must stay "atom_positions": every consumer of this dict
+                # reads that name — both shard writers' save_structure branches
+                # and any --extra-features-module hook. It was "X" until
+                # 2026-11-16, which nothing read, so --shard-save-structure
+                # silently wrote no structure group at all and feature hooks
+                # always took their "no coordinates" path.
+                features["atom_positions"] = pos[i, mask].cpu()   # [L, n_atoms, 3]
 
             repair_logs = batch.get("repair_log")
             repair_maps = batch.get("repair_map")
@@ -1275,12 +1356,12 @@ class Frustratometer3(_FromPDBMixin, pl.LightningModule):
                 ]
 
             if residue_dens is not None:
-                features["DensityRes"] = residue_dens[i, mask].cpu().float()
+                features["DensityRes"] = residue_dens[i, mask].cpu()
 
             # ── singleresidue (ASCII: NativeEnergy / DecoyEnergy / SDEnergy / FrstIndex / FrstState) ──
             if "singleresidue" in result:
                 sr = result["singleresidue"][i]
-                fi_sr = sr[mask].cpu().float()
+                fi_sr = sr[mask].cpu()
                 features["FrstIndex"] = fi_sr
                 features["FrstState"] = torch.searchsorted(
                     self.coefficients.frustration_thresholds[0], fi_sr
@@ -1288,11 +1369,11 @@ class Frustratometer3(_FromPDBMixin, pl.LightningModule):
 
                 sr_nat = result.get("_singleresidue_native_energy")
                 if sr_nat is not None:
-                    features["NativeEnergy"] = sr_nat[i, mask].cpu().float()
+                    features["NativeEnergy"] = sr_nat[i, mask].cpu()
 
                 sr_stats = result.get("_singleresidue_decoy_stats")  # [B, L, 2]
                 if sr_stats is not None:
-                    ds = sr_stats[i, mask].cpu().float()
+                    ds = sr_stats[i, mask].cpu()
                     features["DecoyEnergy"] = ds[:, 0]
                     features["SDEnergy"]    = ds[:, 1]
 
@@ -1304,14 +1385,14 @@ class Frustratometer3(_FromPDBMixin, pl.LightningModule):
             if sr_mut is not None and "singleresidue" in result:
                 GLY_IDX = 5
                 aa_cpu  = aa[mask].cpu()
-                mut_e   = sr_mut["energies"][i, mask].cpu().float()  # [L, 20]
+                mut_e   = sr_mut["energies"][i, mask].cpu()  # [L, 20]
 
                 # Decoy stats: prefer per-position stats (gly_water_corr applied)
                 # over global singleresidue decoy stats.
                 d_mean = d_std = None
                 mut_stats = sr_mut.get("stats")
                 if mut_stats is not None:
-                    ds_m   = mut_stats[i, mask].cpu().float()
+                    ds_m   = mut_stats[i, mask].cpu()
                     d_mean, d_std = ds_m[:, 0], ds_m[:, 1]
                 elif "DecoyEnergy" in features and "SDEnergy" in features:
                     d_mean = features["DecoyEnergy"]
@@ -1324,7 +1405,7 @@ class Frustratometer3(_FromPDBMixin, pl.LightningModule):
                     # Case 2: non-GLY native → GLY decoy (CA geometry correction)
                     gly_fi_all = sr_mut.get("_gly_mutation_fi")
                     if gly_fi_all is not None:
-                        gly_fi    = gly_fi_all[i, mask].cpu().float()   # [L]
+                        gly_fi    = gly_fi_all[i, mask].cpu()   # [L]
                         not_gly   = aa_cpu != GLY_IDX
                         valid_col = not_gly & ~gly_fi.isnan()
                         fi_scan[valid_col, GLY_IDX] = gly_fi[valid_col]
@@ -1332,9 +1413,17 @@ class Frustratometer3(_FromPDBMixin, pl.LightningModule):
                     # Case 1: GLY native → any decoy (vCB geometry correction)
                     gly_nat_fi_all = sr_mut.get("_gly_native_fi")
                     if gly_nat_fi_all is not None:
-                        gly_nat_fi = gly_nat_fi_all[i, mask].cpu().float()  # [L, 20]
+                        gly_nat_fi = gly_nat_fi_all[i, mask].cpu()  # [L, 20]
                         is_gly     = aa_cpu == GLY_IDX
                         fi_scan[is_gly] = gly_nat_fi[is_gly]
+
+                    # X→X is not a mutation: the mutant structure is the native one and
+                    # MutantEnergy already equals NativeEnergy there, so the identity
+                    # column is the native FI for every residue. Applied after both
+                    # corrections above so it wins over the vCB overwrite at GLY rows.
+                    # aa_type 20 (unknown) has no column in [L, 20], so it is excluded.
+                    known = (aa_cpu < 20).nonzero(as_tuple=True)[0]
+                    fi_scan[known, aa_cpu[known].long()] = fi_sr[known].to(fi_scan.dtype)
 
                     fi_scan = fi_scan.nan_to_num(0.0)
                     features["MutantEnergy"]  = mut_e                                # [L, 20]
@@ -1355,7 +1444,7 @@ class Frustratometer3(_FromPDBMixin, pl.LightningModule):
                     valid = (ei[0] >= 0) & (ei[1] >= 0)
                     ei_v  = ei[:, valid].cpu()
 
-                    fi_pw = frust[valid].cpu().float()
+                    fi_pw = frust[valid].cpu()
                     features[f"{mode}_FrstIndex"]  = fi_pw
                     features[f"{mode}_FrstState"]  = torch.searchsorted(
                         self.coefficients.frustration_thresholds[1], fi_pw
@@ -1368,8 +1457,8 @@ class Frustratometer3(_FromPDBMixin, pl.LightningModule):
 
                     # ASCII: DensityRes1 / DensityRes2
                     if residue_dens is not None:
-                        features[f"{mode}_DensityRes1"] = residue_dens[i, ei_v[0]].cpu().float()
-                        features[f"{mode}_DensityRes2"] = residue_dens[i, ei_v[1]].cpu().float()
+                        features[f"{mode}_DensityRes1"] = residue_dens[i, ei_v[0]].cpu()
+                        features[f"{mode}_DensityRes2"] = residue_dens[i, ei_v[1]].cpu()
 
                     # ASCII: Res1 / Res2 / ChainRes1 / ChainRes2
                     if residue_idx is not None:
@@ -1394,22 +1483,76 @@ class Frustratometer3(_FromPDBMixin, pl.LightningModule):
                     # ASCII: NativeEnergy
                     pw_nat = result.get(f"_{mode}_native_energy")
                     if pw_nat is not None:
-                        features[f"{mode}_NativeEnergy"] = pw_nat[i, valid].cpu().float()
+                        features[f"{mode}_NativeEnergy"] = pw_nat[i, valid].cpu()
 
                     # ASCII: DecoyEnergy / SDEnergy — [B,E,2] per-edge or [B,2] global
                     pw_stats = result.get(f"_{mode}_decoy_stats")
                     if pw_stats is not None:
                         if pw_stats.dim() == 3:
-                            ds = pw_stats[i, valid].cpu().float()
+                            ds = pw_stats[i, valid].cpu()
                             features[f"{mode}_DecoyEnergy"] = ds[:, 0]
                             features[f"{mode}_SDEnergy"]    = ds[:, 1]
                         else:
                             E = int(valid.sum())
-                            features[f"{mode}_DecoyEnergy"] = pw_stats[i, 0].item() * torch.ones(E)
-                            features[f"{mode}_SDEnergy"]    = pw_stats[i, 1].item() * torch.ones(E)
+                            features[f"{mode}_DecoyEnergy"] = pw_stats[i, 0].cpu().expand(E)
+                            features[f"{mode}_SDEnergy"]    = pw_stats[i, 1].cpu().expand(E)
                 else:
-                    features[f"{mode}_FrstIndex"] = frust.cpu().float()
+                    features[f"{mode}_FrstIndex"] = frust.cpu()
 
+            # ── DMFS mutation scan tensors ─────────────────────────────────────
+            pw_thresholds = self.coefficients.frustration_thresholds[1].cpu()
+            for dmfs_mode in ("mutational", "configurational"):
+                dmfs_key = f"_{dmfs_mode}_mutations"
+                dmfs = result.get(dmfs_key)
+                if dmfs is None:
+                    continue
+                ei    = batch["edge_index"][i].cpu()
+                valid = (ei >= 0).all(dim=0)
+                # mutational uses keys "energies"/"aas"; configurational uses "all_energies"/"all_aas"
+                _e_key  = "energies"   if dmfs_mode == "mutational" else "all_energies"
+                _aa_key = "aas"        if dmfs_mode == "mutational" else "all_aas"
+                all_e   = dmfs[_e_key][i].cpu().float()[valid]            # [E_valid, 400]
+                all_aas = dmfs[_aa_key].cpu()                             # [2, 400]
+                # native energy: mutational stores it at top-level result, configurational in dmfs dict
+                if dmfs_mode == "mutational":
+                    _nat = result.get("_mutational_native_energy")
+                    nat_e = _nat[i].cpu().float()[valid] if _nat is not None else torch.zeros(valid.sum())
+                else:
+                    nat_e = dmfs["native_energy"][i].cpu().float()[valid]  # [E_valid]
+
+                # per-contact decoy stats for FI computation
+                if dmfs_mode == "mutational":
+                    pw_stats = result.get("_mutational_decoy_stats")
+                    if pw_stats is not None:
+                        if pw_stats.dim() == 3:
+                            dstats = pw_stats[i].cpu().float()[valid]      # [E_valid, 2]
+                            decoy_e = dstats[:, 0].unsqueeze(1)            # [E_valid, 1]
+                            decoy_s = dstats[:, 1].unsqueeze(1).clamp(min=1e-8)
+                        else:
+                            decoy_e = pw_stats[i, 0].cpu().float()
+                            decoy_s = pw_stats[i, 1].cpu().float().clamp(min=1e-8)
+                        fi = (decoy_e - all_e) / decoy_s                   # [E_valid, 400]
+                    else:
+                        fi = None
+                else:  # configurational: global decoy stats (matches fix_backbone.cpp)
+                    conf_mean = dmfs["decoy_mean"][i].cpu().float()
+                    conf_std  = dmfs["decoy_std"][i].cpu().float().clamp(min=1e-8)
+                    fi = (conf_mean - all_e) / conf_std                   # [E_valid, 400]
+
+                features[f"{dmfs_mode}_dmfs_MutantEnergy"]  = all_e
+                features[f"{dmfs_mode}_dmfs_NativeEnergy"]  = nat_e
+                features[f"{dmfs_mode}_dmfs_all_aas"]       = all_aas.to(torch.int8)
+                if fi is not None:
+                    features[f"{dmfs_mode}_dmfs_FrstIndex"] = fi.to(torch.float32)
+                    features[f"{dmfs_mode}_dmfs_FrstState"] = torch.searchsorted(
+                        pw_thresholds, fi.reshape(-1)
+                    ).reshape(fi.shape).to(torch.int8)
+
+            yield name, features, L
+
+    def _write_shards(self, batch, result):
+        """Write static structure records, retaining the existing error reporting."""
+        for name, features, L in self.iter_shard_features(batch, result):
             try:
                 self._shard_writer.add(name, features, L)
             except Exception as exc:
@@ -1418,6 +1561,8 @@ class Frustratometer3(_FromPDBMixin, pl.LightningModule):
                 self._shard_writer.record_failure()
 
     def predict_step(self, batch, batch_idx, dataloader_idx=0):
+        if batch is None:
+            return None
         result = self(batch)
         if self._shard_writer is not None:
             self._write_shards(batch, result)

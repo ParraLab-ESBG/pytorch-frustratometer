@@ -6,17 +6,21 @@ Scatter plot comparing two independent FrustratometeR runs to show self-consiste
 Uses the same visual style as fig2_scatter.
 
 Usage (on server):
-    python docs/plot_self_consistency.py \\
+    python -m pytorch_frustratometer.plots.plot_self_consistency \\
         --dir1  /gpfs/.../dompdb_v4.4 \\
         --dir2  /gpfs/.../dompdb_v4.4_rerun \\
         --label1 "FrustratometeR Run 1" \\
         --label2 "FrustratometeR Run 2" \\
-        --out   docs/self_consistency.png
+        --out   self_consistency.png
 """
 from __future__ import annotations
 
 import argparse
+import csv
+import filecmp
 import sys
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import matplotlib
@@ -97,8 +101,8 @@ def _load_singleresidue_pair(path1: Path, path2: Path):
 
 def _load_pair_pair(path1: Path, path2: Path):
     """Read two mutational/configurational files and return matched (vals1, vals2)."""
-    df1 = pd.read_csv(str(path1), sep=" ", comment="#")
-    df2 = pd.read_csv(str(path2), sep=" ", comment="#")
+    df1 = pd.read_csv(str(path1), sep=r"\s+", comment="#")
+    df2 = pd.read_csv(str(path2), sep=r"\s+", comment="#")
 
     fi_col = next((c for c in ("FrstIndex", "TrueFrstIndex") if c in df1.columns), None)
     if fi_col is None or fi_col not in df2.columns:
@@ -178,6 +182,58 @@ def _load_from_parquet(precomputed_dir: Path, mode: str):
         return None, None
 
 
+# ---------------------------------------------------------------------------
+# Per-domain comparison (was prepare_plot_inputs.py)
+# ---------------------------------------------------------------------------
+
+def _compare_domain(args) -> dict:
+    """Report whether one domain's FrustrationData is identical between two runs."""
+    dir1, dir2, domain = args
+    d1 = Path(dir1) / f"{domain}.done" / "FrustrationData"
+    d2 = Path(dir2) / f"{domain}.done" / "FrustrationData"
+    if not d1.is_dir() or not d2.is_dir():
+        return dict(domain=domain, status="missing_report", differences="")
+
+    names1 = {q.name for q in d1.iterdir() if q.is_file()}
+    names2 = {q.name for q in d2.iterdir() if q.is_file()}
+    # shallow=False compares contents. The two runs are written at different
+    # times, so a shallow compare would call every file different.
+    differing = [n for n in sorted(names1 & names2)
+                 if not filecmp.cmp(d1 / n, d2 / n, shallow=False)]
+    differing += sorted(names1 ^ names2)          # present under only one run
+    return dict(domain=domain,
+                status="different" if differing else "identical",
+                differences=",".join(differing))
+
+
+def write_comparison(dir1: Path, dir2: Path, domains: list[str], out: Path,
+                     workers: int = 16) -> Counter:
+    """Write the per-domain identical/different table and return its tallies."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    counts: Counter = Counter()
+    with out.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["domain", "status", "differences"],
+                                delimiter="\t")
+        writer.writeheader()
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for record in pool.map(_compare_domain,
+                                   ((dir1, dir2, d) for d in domains), chunksize=64):
+                writer.writerow(record)
+                counts[record["status"]] += 1
+    print(f"wrote {out}", flush=True)
+    print(f"domain comparisons: {dict(counts)}", flush=True)
+    return counts
+
+
+def _domains_in(dir1: Path, dir2: Path, listing: Path | None) -> list[str]:
+    """Domain names: from a list file if given, else the intersection of both runs."""
+    if listing is not None:
+        return [d.strip() for d in listing.read_text().splitlines() if d.strip()]
+    names = {q.name[:-len(".done")] for q in dir1.glob("*.done")}
+    names &= {q.name[:-len(".done")] for q in dir2.glob("*.done")}
+    return sorted(names)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir1",   required=True, help="FrustratometeR run 1 directory")
@@ -187,12 +243,32 @@ def main():
     ap.add_argument("--precomputed-dir", default=None,
                     help="Directory of parquet files from precompute_cath_data.py")
     ap.add_argument("--out",    default="self_consistency.png")
+    ap.add_argument("--domains", default=None,
+                    help="Domain list, one per line. Default: the domains present in both runs.")
+    ap.add_argument("--write-comparison", default=None, metavar="TSV",
+                    help="Also write the per-domain identical/different table to TSV "
+                         "(this is what prepare_plot_inputs.py used to produce).")
+    ap.add_argument("--compare-only", action="store_true",
+                    help="Write the comparison table and exit without plotting.")
+    ap.add_argument("--workers", type=int, default=16,
+                    help="Processes for the comparison pass. Default: 16.")
     args = ap.parse_args()
+
+    if args.compare_only and not args.write_comparison:
+        ap.error("--compare-only needs --write-comparison TSV")
 
     dir1, dir2 = Path(args.dir1), Path(args.dir2)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     precomputed_dir = Path(args.precomputed_dir) if args.precomputed_dir else None
+
+    if args.write_comparison:
+        listing = Path(args.domains) if args.domains else None
+        domains = _domains_in(dir1, dir2, listing)
+        print(f"Comparing {len(domains):,} domains…", flush=True)
+        write_comparison(dir1, dir2, domains, Path(args.write_comparison), args.workers)
+        if args.compare_only:
+            return
 
     _cmaps = {m: mcolors.LinearSegmentedColormap.from_list(f"_c_{m}", ["#d0d0d0", PALETTE[m]])
               for m in MODES}
@@ -207,6 +283,11 @@ def main():
                 v1, v2 = load_mode(dir1, dir2, mode)
         else:
             v1, v2 = load_mode(dir1, dir2, mode)
+        # Fail loudly rather than handing an empty array to the plotting code,
+        # which otherwise renders an empty panel with no indication why.
+        if v1 is None or not len(v1):
+            raise RuntimeError(f"No finite paired scores for {mode}")
+        print(f"  {len(v1):,} finite paired scores", flush=True)
         all_samples[mode] = (v1, v2)
 
     sr_v1, _ = all_samples.get("singleresidue", (None, None))

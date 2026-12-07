@@ -93,8 +93,13 @@ def from_cif_string(pdb_str: str, chain_id: Optional[str] = None, fn: Optional[s
   structure = parser.get_structure('none', pdb_fh)
   return from_biopython(structure, chain_id=chain_id, fn=fn)
 
-def _from_biotite_array(arr, fn=None, chain_id: Optional[str] = None, label_to_auth=None) -> Protein:
-  """Convert a biotite AtomArray (model already selected) to Protein — fully vectorized."""
+def _from_biotite_array(arr, fn=None, chain_id: Optional[str] = None, label_to_auth=None,
+                        return_atom_mapping: bool = False):
+  """Convert an AtomArray to Protein, optionally returning its coordinate scatter map.
+
+  Mapping entries are (source atom indices, destination residue indices, atom slots)
+  relative to the array after any chain selection.
+  """
   import biotite.structure as struc
 
   if chain_id is not None:
@@ -189,7 +194,7 @@ def _from_biotite_array(arr, fn=None, chain_id: Optional[str] = None, label_to_a
       m = chain_index == ci_val
       seq_residue_index[m] = np.arange(1, int(m.sum()) + 1)
 
-  return Protein(
+  prot = Protein(
       atom_positions=pos_out,
       atom_mask=mask_out,
       aatype=aatype_out,
@@ -201,6 +206,9 @@ def _from_biotite_array(arr, fn=None, chain_id: Optional[str] = None, label_to_a
       auth_seq_id=auth_seq_id_out,
       ins_code=np.array([c.strip() for c in ins_r[kr].astype(str)], dtype='U4'),
   )
+  if return_atom_mapping:
+    return prot, (np.flatnonzero(keep_atom), new_res_idx, new_slots)
+  return prot
 
 
 def from_pdb_biotite(fn, chain_id: Optional[str] = None, altloc: str = 'first') -> Protein:

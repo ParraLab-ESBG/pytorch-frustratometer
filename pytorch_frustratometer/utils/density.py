@@ -123,11 +123,15 @@ def compute_residue_densities(
     cfg,
     *,
     chain_index: torch.Tensor | None = None,    # [B, L]
-    edge_index: torch.Tensor | None = None,     # [B, 2, E] — enables sparse path
+    edge_index: torch.Tensor | None = None,     # [B, 2, E] Accepted for compatibility; does not restrict density (Set to None)
     dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Physics path: burial and water densities from structural inputs.
+
+    Use the full distance matrix so contact selection by min_seq_distance cannot
+    remove valid density neighbors. The edge_index argument is ignored; density
+    uses burial_min_sep, the spatial cutoff, and the residue/chain masks instead.
 
     Returns:
         residue_densities: [B, L]   water-contact density (for sigma_wat)
@@ -136,9 +140,9 @@ def compute_residue_densities(
     """
     edge_mask = seq_mask.bool() & ~hetatm.bool()
     backbone  = atom_positions[..., :5, :]
-    di = _density_intermediates(distance, edge_mask, residue_index, backbone, aatype_int, cfg,
+    di = _density_intermediates(distance.to(dtype), edge_mask, residue_index, backbone, aatype_int, cfg,
                                 chain_id=chain_index, dtype=dtype,
                                 burial_min_sep=cfg.burial_min_sep,
-                                edge_index=edge_index, return_rho=False)
+                                edge_index=None, return_rho=False)
     water_density = di.residue_densities
     return water_density, water_density, distance

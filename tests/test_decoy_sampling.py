@@ -8,6 +8,7 @@ C random stream (use_c_rand). LAMMPS draws its decoys the same way, from the res
 from __future__ import annotations
 
 import ctypes
+import sys
 
 import pytest
 import torch
@@ -137,6 +138,13 @@ def test_pseudocount_weights_count_only_valid_standard_residues(draw):
     assert (decoys == ALA).double().mean().item() == pytest.approx(1 / 24, abs=0.01)
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="validates bit-for-bit parity with the glibc rand() stream that the "
+           "LAMMPS/C++ reference uses; C rand() is implementation-defined, so "
+           "other platforms (macOS libSystem, BSD) produce a different, "
+           "self-consistent sequence that cannot match the reference",
+)
 def test_c_rand_mutational_decoys_follow_the_c_random_stream():
     """Feature: with use_c_rand, mutational decoys reproduce the C++ random stream over the valid residues.
 

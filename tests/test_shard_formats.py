@@ -5,7 +5,6 @@ Tests cover:
   - _features_to_rows() for all modes and combinations
   - ParquetShardWriter roundtrip
   - HDF5ShardWriter roundtrip (skipped when PyTables not installed)
-  - PtZstShardWriter smoke test
   - make_shard_writer() factory
 """
 from __future__ import annotations
@@ -138,7 +137,7 @@ class TestFeaturesToRowsSR:
     def test_singleresidue_dtypes(self):
         df = self._fn("x", _make_sr_features(L=4))["singleresidue"]
         assert df["Res"].dtype == np.int32
-        assert df["AA"].dtype == np.int8
+        assert set(df["AA"]) <= set("ACDEFGHIKLMNPQRSTVWYX")
         assert df["FrstIndex"].dtype == np.float32
         assert df["FrstState"].dtype == np.int8
 
@@ -196,7 +195,7 @@ class TestFeaturesToRowsScan:
         # Each residue should have all 20 AA mutants
         for r in range(L):
             block = df.iloc[r * 20:(r + 1) * 20]
-            assert sorted(block["AA_mutant"].tolist()) == list(range(20))
+            assert sorted(block["AA_mutant"].tolist()) == list("ACDEFGHIKLMNPQRSTVWY")
 
     def test_scan_res_repeats(self):
         L = 3
@@ -258,7 +257,7 @@ class TestFeaturesToRowsPairwise:
         feat = _add_pairwise(_make_sr_features(L=6), mode, E=5)
         df = self._fn("x", feat)[mode]
         assert df["Res1"].dtype == np.int32
-        assert df["AA1"].dtype == np.int8
+        assert set(df["AA1"]) <= set("ACDEFGHIKLMNPQRSTVWYX")
         assert df["FrstIndex"].dtype == np.float32
         assert df["FrstState"].dtype == np.int8
 
@@ -395,7 +394,8 @@ class TestParquetShardWriter:
         np.testing.assert_array_almost_equal(
             df["FrstIndex"].values, feat["FrstIndex"].numpy(), decimal=5
         )
-        np.testing.assert_array_equal(df["AA"].values, feat["AA"].numpy())
+        np.testing.assert_array_equal(df["AA"].values,
+                                      np.array(list("ACDEFGHIKLMNPQRSTVWY"))[feat["AA"].numpy()])
 
 
 # ---------------------------------------------------------------------------
@@ -437,108 +437,6 @@ class TestHDF5ShardWriter:
             writer.add("p1", feat, 3)
             writer.finalize()
 
-
-# ---------------------------------------------------------------------------
-# PtZstShardWriter smoke test
-# ---------------------------------------------------------------------------
-
-class TestPtZstShardWriter:
-    def test_add_and_finalize(self, tmp_path):
-        from pytorch_frustratometer.data.shard_formats import make_shard_writer
-
-        writer = make_shard_writer("pt.zst", tmp_path, shard_size=2)
-        for i in range(3):
-            feat = _make_sr_features(L=4, seed=i)
-            writer.add(f"p{i}", feat, 4)
-        writer.finalize()
-
-        assert (tmp_path / "metadata.json").exists()
-
-    def test_shard_files_written(self, tmp_path):
-        from pytorch_frustratometer.data.shard_formats import make_shard_writer
-
-        writer = make_shard_writer("pt.zst", tmp_path, shard_size=2)
-        for i in range(4):
-            feat = _make_sr_features(L=3, seed=i)
-            writer.add(f"p{i}", feat, 3)
-        writer.finalize()
-
-        shards = list(tmp_path.glob("*.pt.zst"))
-        assert len(shards) >= 1
-
-    def test_save_structure_stores_backbone_positions(self, tmp_path):
-        """save_structure=True: atom_positions sliced to backbone_positions [L,5,3]."""
-        from pytorch_frustratometer.data.shard_formats import PtZstShardWriter
-
-        L = 5
-        writer = PtZstShardWriter(tmp_path, shard_size=10, save_structure=True)
-        feat = _make_sr_features(L=L)
-        feat["atom_positions"] = torch.randn(L, 37, 3).float()
-
-        captured = {}
-        original_add = writer._writer.add
-        def _capture(entry, features, length):
-            captured.update(features)
-            original_add(entry, features, length)
-        writer._writer.add = _capture
-
-        writer.add("p1", feat, L)
-        writer.finalize()
-
-        assert "atom_positions" not in captured, "full atom_positions should be dropped"
-        assert "backbone_positions" in captured
-        assert captured["backbone_positions"].shape == (L, 5, 3)
-
-    def test_save_structure_false_drops_atom_positions(self, tmp_path):
-        """save_structure=False (default): atom_positions dropped, no backbone_positions."""
-        from pytorch_frustratometer.data.shard_formats import PtZstShardWriter
-
-        L = 4
-        writer = PtZstShardWriter(tmp_path, shard_size=10)
-        feat = _make_sr_features(L=L)
-        feat["atom_positions"] = torch.randn(L, 37, 3).float()
-
-        captured = {}
-        original_add = writer._writer.add
-        def _capture(entry, features, length):
-            captured.update(features)
-            original_add(entry, features, length)
-        writer._writer.add = _capture
-
-        writer.add("p1", feat, L)
-        writer.finalize()
-
-        assert "atom_positions"     not in captured
-        assert "backbone_positions" not in captured
-
-    def test_save_sidechain_centroid_stores_tensor(self, tmp_path):
-        """save_sidechain_centroid=True: sidechain_centroid [L,3] stored."""
-        from pytorch_frustratometer.data.shard_formats import PtZstShardWriter
-
-        L = 5
-        writer = PtZstShardWriter(tmp_path, shard_size=10,
-                                  save_structure=True, save_sidechain_centroid=True)
-        feat = _make_sr_features(L=L)
-        feat["atom_positions"] = torch.randn(L, 37, 3).float()
-
-        captured = {}
-        original_add = writer._writer.add
-        def _capture(entry, features, length):
-            captured.update(features)
-            original_add(entry, features, length)
-        writer._writer.add = _capture
-
-        writer.add("p1", feat, L)
-        writer.finalize()
-
-        assert "sidechain_centroid" in captured
-        assert captured["sidechain_centroid"].shape == (L, 3)
-
-
-# ---------------------------------------------------------------------------
-# make_shard_writer factory
-# ---------------------------------------------------------------------------
-
 class TestFactory:
     def test_parquet_returns_parquet_writer(self, tmp_path):
         from pytorch_frustratometer.data.shard_formats import (
@@ -553,12 +451,6 @@ class TestFactory:
         )
         assert isinstance(make_shard_writer("hdf5", tmp_path), HDF5ShardWriter)
         assert isinstance(make_shard_writer("h5",   tmp_path), HDF5ShardWriter)
-
-    def test_ptzst_returns_ptzst_writer(self, tmp_path):
-        from pytorch_frustratometer.data.shard_formats import (
-            make_shard_writer, PtZstShardWriter,
-        )
-        assert isinstance(make_shard_writer("pt.zst", tmp_path), PtZstShardWriter)
 
     def test_h5native_returns_native_writer(self, tmp_path):
         from pytorch_frustratometer.data.shard_formats import (
@@ -669,10 +561,10 @@ class TestNativeHDF5ShardWriter:
         w.add("p1", feat, L)
         w.finalize()
         with self._open(tmp_path) as hf:
-            assert "mutation_scan" in hf["p1"]
-            assert hf["p1/mutation_scan/ScanFrstIndex"].shape == (L, 20)
-            assert hf["p1/mutation_scan/MutantEnergy"].shape == (L, 20)
-            assert hf["p1/mutation_scan/ScanFrstState"].shape == (L, 20)
+            assert "singleresidue_dmfs" in hf["p1"]
+            assert hf["p1/singleresidue_dmfs/FrstIndex"].shape == (L, 20)
+            assert hf["p1/singleresidue_dmfs/MutantEnergy"].shape == (L, 20)
+            assert hf["p1/singleresidue_dmfs/FrstState"].shape == (L, 20)
 
     def test_mutation_scan_values(self, tmp_path):
         L = 4
@@ -681,8 +573,10 @@ class TestNativeHDF5ShardWriter:
         w.add("p1", feat, L)
         w.finalize()
         with self._open(tmp_path) as hf:
+            # singleresidue_dmfs is absent from _SCALEOFFSET_DIGITS, so it is
+            # stored losslessly — exact to float32 precision.
             np.testing.assert_array_almost_equal(
-                hf["p1/mutation_scan/ScanFrstIndex"][:],
+                hf["p1/singleresidue_dmfs/FrstIndex"][:],
                 feat["ScanFrstIndex"].numpy(), decimal=5,
             )
 
@@ -743,7 +637,7 @@ class TestNativeHDF5ShardWriter:
         w.finalize()
         with self._open(tmp_path) as hf:
             assert "structure" in hf["p1"]
-            assert hf["p1/structure/X"].shape == (L, 5, 3)
+            assert hf["p1/structure/atom_positions"].shape == (L, 5, 3)
 
     def test_structure_values_match_backbone(self, tmp_path):
         L = 4
@@ -755,7 +649,7 @@ class TestNativeHDF5ShardWriter:
         w.finalize()
         with self._open(tmp_path) as hf:
             np.testing.assert_array_almost_equal(
-                hf["p1/structure/X"][:],
+                hf["p1/structure/atom_positions"][:],
                 ap[:, :5, :].numpy(), decimal=5,
             )
 
@@ -767,7 +661,7 @@ class TestNativeHDF5ShardWriter:
         w.add("p1", feat, L)
         w.finalize()
         with self._open(tmp_path) as hf:
-            assert hf["p1/structure/X"].shape == (L, 6, 3)  # 5 backbone + 1 sidechain
+            assert hf["p1/structure/atom_positions"].shape == (L, 6, 3)  # 5 backbone + 1 sidechain
 
     def test_no_structure_by_default(self, tmp_path):
         L = 4
@@ -829,3 +723,96 @@ class TestNativeHDF5ShardWriter:
         with self._open(tmp_path) as hf:
             stored = json.loads(hf.attrs["coefficients"])
             assert "tert_frust_ndecoys" in stored
+def test_amino_acid_export_alphabet_and_invalid_values():
+    """Export every encoded residue and reject unsupported encodings."""
+    from pytorch_frustratometer.data.shard_formats import amino_acid_letters
+    assert "".join(amino_acid_letters(range(20))) == "ACDEFGHIKLMNPQRSTVWY"
+    assert amino_acid_letters([-1, 20, "G"]).tolist() == ["X", "X", "G"]
+    with pytest.raises(ValueError, match="Invalid amino-acid"):
+        amino_acid_letters([21])
+
+
+# ---------------------------------------------------------------------------
+# h5native group naming
+# ---------------------------------------------------------------------------
+
+class TestNativeHDF5GroupNames:
+    """A protein's group is keyed by its identifier, not the path it came from.
+
+    The entry string the writer is handed is whatever identified the structure,
+    and for `run` over files that is an absolute path. Using it verbatim put the
+    whole filesystem path in the file -- a protein nine levels down under a
+    top-level group literally named "gpfs". These pin the stem-plus-provenance
+    behaviour that replaced it.
+    """
+
+    def _writer(self, tmp):
+        from pytorch_frustratometer.data.shard_formats import NativeHDF5ShardWriter
+        return NativeHDF5ShardWriter(output_dir=tmp)
+
+    def test_absolute_path_becomes_stem(self):
+        from pytorch_frustratometer.data.shard_formats import NativeHDF5ShardWriter as W
+        assert W._group_name("/gpfs/projects/x/dompdb_v4.4/1g3iW02.pdb", {}) == "1g3iW02"
+
+    @pytest.mark.parametrize("entry,expected", [
+        ("relative/2bhvA02.cif", "2bhvA02"),
+        ("4blm_A.pdb.gz", "4blm_A"),
+        ("/a/b/c.ent", "c"),
+        ("struct_0", "struct_0"),          # the no-structure_file fallback
+        ("bare_name", "bare_name"),
+    ])
+    def test_suffixes_and_fallbacks(self, entry, expected):
+        from pytorch_frustratometer.data.shard_formats import NativeHDF5ShardWriter as W
+        assert W._group_name(entry, {}) == expected
+
+    def test_colliding_stems_do_not_merge(self):
+        """Two paths with the same stem must not land in one group.
+
+        Silently merging two proteins would corrupt both; a suffix is the
+        lesser evil, and dynamic_clusters.py already treats ambiguous stems as
+        an error condition rather than something to resolve by guessing.
+        """
+        from pytorch_frustratometer.data.shard_formats import NativeHDF5ShardWriter as W
+        used = {}
+        first = W._group_name("/one/dir/1g3iW02.pdb", used)
+        second = W._group_name("/other/dir/1g3iW02.pdb", used)
+        third = W._group_name("/third/dir/1g3iW02.pdb", used)
+        assert first == "1g3iW02"
+        assert len({first, second, third}) == 3, (first, second, third)
+
+    def test_written_shard_is_flat_and_keeps_provenance(self):
+        h5py = pytest.importorskip("h5py")
+        source = "/gpfs/projects/bsc08/x/dompdb_v4.4/1g3iW02.pdb"
+        with tempfile.TemporaryDirectory() as tmp:
+            writer = self._writer(tmp)
+            writer.add(source, _make_sr_features(L=5), 5)
+            writer.finalize()
+
+            shards = sorted(Path(tmp).glob("shard_*.h5native"))
+            assert shards, "writer produced no shard"
+            with h5py.File(shards[0], "r") as hf:
+                groups = sorted(k for k in hf.keys() if isinstance(hf[k], h5py.Group))
+                assert groups == ["1g3iW02"], groups
+                # no filesystem path anywhere in the tree
+                assert "gpfs" not in hf.keys()
+                assert hf["1g3iW02"].attrs["source"] == source
+                assert [e.decode() if isinstance(e, bytes) else e
+                        for e in hf["entries"][:]] == ["1g3iW02"]
+                assert [e.decode() if isinstance(e, bytes) else e
+                        for e in hf["source_paths"][:]] == [source]
+
+    def test_readers_resolve_by_the_index(self):
+        """evo/shards.py resolves a protein as hf.get(entries[i]), so the index
+        must carry group names rather than the original paths."""
+        h5py = pytest.importorskip("h5py")
+        from pytorch_frustratometer.evo.shards import entry_stem
+        with tempfile.TemporaryDirectory() as tmp:
+            writer = self._writer(tmp)
+            writer.add("/some/dir/4blm_A.pdb", _make_sr_features(L=4), 4)
+            writer.finalize()
+            shard = sorted(Path(tmp).glob("shard_*.h5native"))[0]
+            with h5py.File(shard, "r") as hf:
+                for raw in hf["entries"][:]:
+                    entry = raw.decode() if isinstance(raw, bytes) else raw
+                    assert hf.get(entry) is not None, entry
+                    assert entry_stem(entry) == entry

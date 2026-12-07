@@ -275,12 +275,9 @@ class AWSEM(torch.nn.Module):
 
             out["configurational"] = fi_conf
             if self.run_dmfs:
-                conf_mut = decoy_results["configurational"]
-                if "energies" in conf_mut:
-                    out["_configurational_mutations"] = {
-                        "energies": conf_mut["energies"],
-                        "res_type": conf_mut["res_type"],
-                    }
+                out["_configurational_mutations"] = self.compute_configurational_dmfs(
+                    batch, conf_stats
+                )
 
             if "configurational_frust_true" in batch and "configurational_frust_mask" in batch:
                 true_conf  = batch["configurational_frust_true"].to(fi_conf.device)
@@ -361,26 +358,32 @@ class AWSEM(torch.nn.Module):
         dict
             Dictionary containing decoy statistics and sampled amino acids.
         """
-        from .configurational import sample_configurational_decoys
-
         results = {}
 
         if "configurational" in self.mode:
-            decoy_distances, decoy_density, decoy_aa = sample_configurational_decoys(
-                distance_matrix=batch["distance"],
-                residue_density=batch["residue_density"],
-                aa_type=batch["aa_type"],
-                seq_mask=batch["seq_mask"],
-                n_decoys=self.n_decoys,
-                cutoff=self.coefficients.tert_frust_cutoff,
-                use_c_rand=self.use_c_rand,
-            )
+            # Delegate to ConfigurationalMixin so every configurational decoy draw
+            # goes through one implementation. This used to be an inlined copy that
+            # passed no decoy_distribution and ignored gly_pair_correction, so
+            # tert_frust_decoy_distribution, tert_frust_exclude_native and the GLY
+            # correction silently did nothing on this path -- and because the two
+            # samplers consume the RNG differently, the same seed produced
+            # different decoys depending on which entry point a model used.
+            decoy_distances, decoy_density, decoy_aa = self.draw_configurational_decoys(batch)
 
             decoy_elec = self.calculate_electrostatics(decoy_aa[0], decoy_aa[1], decoy_distances)
 
+            # "*_exclude_native" rejects decoys whose AA matches the native at that
+            # edge. The exclusion is applied here, per edge, not in the sampler --
+            # this path previously omitted it, so --exclude-native was a no-op.
+            native_edge_aa_excl = None
+            if self.resolve_decoy_distribution().endswith("_exclude_native"):
+                aa_src, aa_dst = self._gather_node(batch["aa_type"], batch["edge_index"])
+                native_edge_aa_excl = (aa_src, aa_dst)
+
             conf_stats = self._compute_energy(
                 batch, decoy_aa, decoy_distances, decoy_density, decoy_elec,
-                return_decoy_energies=self.run_dmfs, return_stats=True
+                return_decoy_energies=self.run_dmfs, return_stats=True,
+                native_edge_aa=native_edge_aa_excl,
             )
 
             if self.run_dmfs:

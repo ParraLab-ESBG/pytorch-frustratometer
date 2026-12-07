@@ -404,6 +404,46 @@ def _savefig(fig, path: Path, dpi: int = 150) -> None:
 
 # ── 3-D structure utilities (PyMOL headless) ──────────────────────────────────
 
+#: B-factor for an atom with no frustration index. NOT 0.0, which a viewer
+#: colouring by B-factor renders as a measured, perfectly neutral residue --
+#: indistinguishable from a real result. _write_bfactor_pdb below still
+#: defaults to 0.0 for backward compatibility; prefer this.
+NO_INDEX = -999.0
+
+
+def frustration_bfactors(structure, fi_by_residue, missing=NO_INDEX):
+    """Set a structure's B-factors to its per-residue frustration index.
+
+    `run --shard-output` turns the PDB write off (cli.py: write_pdb is False
+    whenever shard_output is given), so a pipeline that needs the shards --
+    FrustraEvo consumes them -- cannot also get the B-factor structures out of
+    the same call. The shard carries FrstIndex per residue, which is the same
+    number the structure writer would have used, so this puts it back.
+
+    FrstIndex is per RESIDUE and B-factor is per ATOM: every atom of a residue
+    takes that residue's index.
+
+    structure     a biotite AtomArray
+    fi_by_residue {res_id: FrstIndex}
+    missing       what to write where there is no index; the default says
+                  "unscored" rather than "neutral"
+    """
+    import numpy as _np
+
+    values = _np.array([fi_by_residue.get(int(r), missing) for r in structure.res_id],
+                       dtype=float)
+    structure.set_annotation("b_factor", values)
+    return structure, int((values == missing).sum())
+
+
+def frustration_bfactors_from_shard(structure, shard, design=None,
+                                    missing=NO_INDEX):
+    """frustration_bfactors, reading the index straight out of a shard frame."""
+    frame = shard if design is None else shard[shard["design"] == design]
+    fi = dict(zip(frame["Res"].astype(int), frame["FrstIndex"].astype(float)))
+    return frustration_bfactors(structure, fi, missing)
+
+
 def _write_bfactor_pdb(src_pdb: Path, res_ids: np.ndarray,
                         values: np.ndarray, out_pdb: Path) -> None:
     """Copy *src_pdb* to *out_pdb*, replacing B-factor column with *values*

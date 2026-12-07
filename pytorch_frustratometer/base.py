@@ -232,6 +232,25 @@ class _FromPDBMixin:
         with torch.no_grad():
             return self(batch)
 
+    def transfer_batch_to_device(self, batch, device, dataloader_idx):
+        """Downcast float64 batch tensors when moving to MPS.
+
+        Apple's MPS backend has no float64, and the dataset emits
+        batch["distance"] as float64 regardless of the requested dtype, so
+        Lightning's default transfer raises there. Lives on the shared mixin
+        because Frustratometer3 and FrustratometerBase are separate hierarchies
+        whose only common ancestor is this one -- it used to sit on
+        Frustratometer3 alone, so the per-mode classes and their CLIs crashed on
+        Apple Silicon while the main CLI worked.
+        """
+        import torch
+        if getattr(device, "type", None) == "mps":
+            batch = {k: v.to(torch.float32)
+                     if isinstance(v, torch.Tensor) and v.dtype == torch.float64
+                     else v
+                     for k, v in batch.items()}
+        return super().transfer_batch_to_device(batch, device, dataloader_idx)
+
 
 class FrustratometerBase(_FromPDBMixin, AWSEM, pl.LightningModule):
     """

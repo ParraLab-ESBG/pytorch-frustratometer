@@ -5,10 +5,16 @@ The references in tests/data/frustratometeR are outputs of the AWSEM Frustratome
 - the Frustratometer web server, for single-chain 1r69 and 1l63, copied from the Python Frustratometer tests;
 - frustratometeR, the Frustratometer R package, for 1r69 split into two chains whose ends are in contact.
 
-Its SeqDist option (3 or 12) controls both the contact network filter (|i-j| >= SeqDist) and the burial
-density — frustratometeR applies the same value to both. PTF decouples them: min_seq_distance=3 for contacts,
-burial_min_sep for burial density. The burial_min_sep values in CONFIGS are the PTF settings that reproduce the
-burial densities frustratometeR computes with the corresponding SeqDist (see tests/data/frustratometeR/README.md).
+Its SeqDist option (3 or 12) changes the burial density only — not the contact network. The contact lists
+are byte-identical at both values (verified on the R package's own 1r69_split output: 339 contacts, same-chain
+min |i-j| = 2), so min_seq_distance=2 reproduces frustratometeR's contacts at any SeqDist. Current
+frustratometeR then uses burial_min_sep = SeqDist, with no exception at 3.
+
+The burial_min_sep values in CONFIGS are the settings that reproduce each reference FILE, which is not the
+same thing: the three seqsep_3 references predate the current release and record the AWSEM web-server density
+(|i-j| >= 2, i.e. burial_min_sep=1), while the seqsep_12 references are current-release output. SeqDist=12
+cannot tell the conventions apart, since |i-j| > 12 and |i-j| >= 13 are one filter. See
+tests/data/frustratometeR/README.md and ParraLab-ESBG/pytorch-frustratometer#1.
 
 Tolerances follow the Python Frustratometer's tests: density 1e-3 and native energies 1.5e-3 (the file
 precision), frustration indices 0.3 (the references sample decoys, and so does configurational frustration).
@@ -83,7 +89,7 @@ def compute(structure: str, k_elec: float = 0.0, **settings) -> Run:
     electrostatics = dict(use_electrostatics=k_elec > 0)
     if k_elec > 0:
         electrostatics.update(k_PlusPlus=k_elec, k_MinusMinus=k_elec, k_PlusMinus=k_elec)
-    coefficients = Coefficients(**{"mode": "all", **electrostatics, **settings})
+    coefficients = Coefficients(**{"mode": "all", "min_seq_distance": 2, "gly_pair_correction": False, **electrostatics, **settings})
     model = Frustratometer3(coefficients, dtype=torch.float64)
     dataset = FrustratometerDataset([str(DATA / f"{structure}.pdb")], coefficients, dtype=torch.float64)
     batch = collate_frustratometer([dataset[0]])
@@ -116,7 +122,8 @@ def density(structure: str, **settings) -> Run:
 def matched(config: str) -> Run:
     """All three modes for a reference configuration, with the separation and electrostatics it was made with."""
     structure, k_elec, burial_min_sep = CONFIGS[config]
-    return compute(structure, k_elec, burial_min_sep=burial_min_sep)
+    # The legacy references score mutational swaps at the native interaction distances.
+    return compute(structure, k_elec, burial_min_sep=burial_min_sep, gly_pair_correction=False)
 
 
 def reference(config: str, mode: str) -> pd.DataFrame:
@@ -173,9 +180,14 @@ def assert_written_density(tmp_path: Path, result: Result, config: str) -> None:
 
 @pytest.mark.parametrize("config", ["1r69_kelec_4.15_seqsep_3", "1l63_kelec_0_seqsep_3",
                                     "1r69_split_kelec_0_seqsep_3"])
-def test_default_density_matches_seqdist3(config: str) -> None:
-    """Feature: with default settings, the residue density is the SeqDist=3 density (same-chain pairs with
-    |i-j| >= 2, pairs in different chains at any separation)."""
+def test_default_density_matches_awsem_web_server(config: str) -> None:
+    """Feature: with default settings, the residue density is the AWSEM web-server density (same-chain pairs
+    with |i-j| >= 2, pairs in different chains at any separation).
+
+    Named for what it tests. These references predate the current frustratometeR, whose SeqDist=3 burial
+    density is |i-j| >= 4 (burial_min_sep=3) -- so this is not a SeqDist=3 parity check, and calling it one
+    was reported as a bug in ParraLab-ESBG/pytorch-frustratometer#1. Use --reproduce-FrustratometeR to match
+    the R package; burial_min_sep=1 is the AWSEM definition and stays the default."""
     structure, k_elec, _ = CONFIGS[config]
     run = density(structure, use_electrostatics=k_elec > 0)
     assert max_density_error(run, config) <= DENSITY_ATOL
@@ -183,12 +195,18 @@ def test_default_density_matches_seqdist3(config: str) -> None:
 
 @pytest.mark.parametrize("config", ["1l63_kelec_0_seqsep_12", "1r69_split_kelec_0_seqsep_12"])
 def test_burial_min_sep_12_matches_seqdist12(config: str) -> None:
-    """Feature: burial_min_sep=12 reproduces the SeqDist=12 density."""
+    """Feature: burial_min_sep=12 reproduces the SeqDist=12 density.
+
+    Holds for current frustratometeR as well as for these references: |i-j| > 12 and |i-j| >= 13 are the
+    same filter, so SeqDist=12 agrees with both conventions and only SeqDist=3 separates them."""
     assert max_density_error(matched(config), config) <= DENSITY_ATOL
 
 
 def test_separation_is_inclusive() -> None:
-    """Feature: burial_min_sep is the smallest same-chain separation that counts (|i-j| > burial_min_sep)."""
+    """Feature: burial_min_sep is the smallest same-chain separation that counts (|i-j| > burial_min_sep).
+
+    Pinned against the AWSEM web-server reference, not current frustratometeR -- see
+    test_default_density_matches_awsem_web_server."""
     run = density("1l63", burial_min_sep=1)
     assert max_density_error(run, "1l63_kelec_0_seqsep_3") <= DENSITY_ATOL
 
@@ -253,7 +271,7 @@ def test_exact_mutational_matches_lammps_million_decoys() -> None:
     """Feature: exact mutational frustration reproduces a direct AWSEM LAMMPS run with 10^6 decoys per contact
     (6u5e chain A, electrostatics off): its contacts, densities, native energies, decoy statistics and frustration
     indices. The reference numbers residues by their 1-based position in the chain."""
-    run = compute("6u5e", mode="mutational")
+    run = compute("6u5e", mode="mutational", gly_pair_correction=False)
     ref = pd.read_csv(LAMMPS_MUTATIONAL, sep=r"\s+")
     first, second = ref["i"].to_numpy() - 1, ref["j"].to_numpy() - 1
     np.testing.assert_allclose(run.coordinates[first], ref[["xi", "yi", "zi"]].to_numpy(), atol=COORDINATE_ATOL)
@@ -310,7 +328,10 @@ def test_cli_burial_min_sep_reaches_written_density(tmp_path: Path) -> None:
 
 
 def test_cli_default_writes_web_server_density(tmp_path: Path) -> None:
-    """Feature: the CLI's default density is the web server's SeqDist=3 density."""
+    """Feature: the CLI's default density is the AWSEM web server's density.
+
+    Already named for the web server. Current frustratometeR's SeqDist=3 is a different number
+    (burial_min_sep=3); --reproduce-FrustratometeR selects it."""
     result = run_cli(tmp_path, "1l63", "--electrostatics", "false")
     assert_written_density(tmp_path, result, "1l63_kelec_0_seqsep_3")
 
@@ -329,3 +350,57 @@ def test_burial_min_sep_survives_yaml_and_set(tmp_path: Path) -> None:
     output = tmp_path / "out"
     result = run_cli(output, "1l63", "--set", "burial_min_sep=12", "--electrostatics", "false")
     assert_written_density(output, result, "1l63_kelec_0_seqsep_12")
+
+@pytest.fixture(scope="module")
+def reproduction_135l(tmp_path_factory) -> Path:
+    """Run the reproduction preset on the deposited RCSB 135L structure."""
+    source = DATA / "135L.pdb"
+    assert source.is_file(), f"Missing reference structure: {source}"
+    output = tmp_path_factory.mktemp("reproduction_135l")
+    result = CliRunner().invoke(cli, [
+        "run", "--structure", str(source), "--output-dir", str(output),
+        "--reproduce-FrustratometeR", 
+        "--mode", "all", "--electrostatics", "true",
+        #"--min-seq-sep", "2", "--burial-min-sep", "3",
+        "--set", "gly_pair_correction=false",
+        "--decoys", "1000", #"--use-c-rand", 
+        "--dtype", "float64",
+        "--accelerator", "cpu", "--devices", "1", "--num-workers", "0", "--no-pdb-write",
+    ])
+    assert result.exit_code == 0, f"{result.output}\nException: {result.exception!r}"
+    return output
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_reproduction_135l_matches_reference(reproduction_135l: Path, mode: str) -> None:
+    """Residue and contact identities and densities agree with the reference."""
+    from pytorch_frustratometer.data.shard_formats import amino_acid_letters
+
+    reference_path = REFERENCES / "135L_A_m0.done" / "FrustrationData" / f"135L_A_m0.pdb_{mode}"
+    assert reference_path.is_file(), f"Missing reference: {reference_path}"
+    generated = list(reproduction_135l.glob(f"**/*.pdb_{mode}"))
+    assert len(generated) == 1, f"Expected one {mode} output, found {generated}"
+    tables = [pd.read_csv(path, sep=r"\s+").rename(columns=lambda name: name.lstrip("#"))
+              for path in (generated[0], reference_path)]
+    keys = (["ChainRes", "Res"] if mode == "singleresidue" else
+            ["ChainRes1", "Res1", "ChainRes2", "Res2"])
+    for label, table in zip(("actual", "reference"), tables):
+        assert not table.duplicated(keys).any(), f"{mode}: duplicate {label} identities"
+    actual, expected = [table.set_index(keys).sort_index() for table in tables]
+    assert actual.index.equals(expected.index), f"{mode}: residue/contact identities differ"
+    for column in (["AA"] if mode == "singleresidue" else ["AA1", "AA2"]):
+        np.testing.assert_array_equal(amino_acid_letters(actual[column]),
+                                      amino_acid_letters(expected[column]),
+                                      err_msg=f"{mode}: {column} identities differ")
+    columns = (["DensityRes"] if mode == "singleresidue" else ["DensityRes1", "DensityRes2"])
+    # columns += ["NativeEnergy", "DecoyEnergy", "SDEnergy", "FrstIndex"]
+    columns += ["FrstIndex"]
+    errors = []
+    for column in columns:
+        observed, desired = actual[column].to_numpy(), expected[column].to_numpy()
+        matches = (np.isfinite(observed) & np.isfinite(desired) &
+                   np.isclose(observed, desired, atol=0.2, rtol=0))
+        for index in np.flatnonzero(~matches):
+            errors.append(f"{mode} {column} {actual.index[index]}: actual={observed[index]}, "
+                          f"reference={desired[index]}, abs_diff={abs(observed[index] - desired[index])}")
+    assert not errors, "\n".join(errors)
